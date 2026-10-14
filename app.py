@@ -125,7 +125,11 @@ def _app_dir() -> Path:
 
 APP_DIR = _app_dir()
 CONFIG_PATH = APP_DIR / "config.json"
-DEFAULT_DOWNLOAD_DIR = APP_DIR / "audio"
+BUILTIN_DIR = APP_DIR / "audio"
+DEFAULT_DOWNLOAD_DIR = BUILTIN_DIR
+# Suoni inclusi (tools/make_presets.py): sempre in libreria, in fondo, anche
+# se la cartella di download è un'altra
+BUILTIN_SOUNDS = ("phon.opus", "phon2.opus", "drone.opus", "pioggia.opus")
 
 YT_URL_RE = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/\S+",
@@ -1028,7 +1032,6 @@ class PopupWindow(QWidget):
         self._next_row_id = 0
         self._downloads: dict[int, Download] = {}
         self._rows: dict[int, DownloadRow] = {}
-        self._library_paths: set[str] = set()  # file_path → riga già presente
 
         self.setWindowFlags(
             Qt.FramelessWindowHint | Qt.Tool | Qt.WindowStaysOnTopHint | Qt.NoDropShadowWindowHint
@@ -1160,6 +1163,15 @@ class PopupWindow(QWidget):
         screen = QGuiApplication.screenAt(self.cursor().pos()) or QGuiApplication.primaryScreen()
         return QRect(target.x(), screen.geometry().bottom() + 4, target.width(), target.height())
 
+    def _resize_animated(self) -> None:
+        """Adatta l'altezza del pannello aperto al numero di righe."""
+        if not self.isVisible() or self._closing:
+            return
+        self._anim.stop()
+        self._anim.setStartValue(self.geometry())
+        self._anim.setEndValue(self._target_geometry())
+        self._anim.start()
+
     # ----- show/hide animati -----
 
     def show_animated(self) -> None:
@@ -1229,6 +1241,8 @@ class PopupWindow(QWidget):
             self.config.save()
             self.folder_lbl.setText(self._folder_label())
             self.folder_lbl.setToolTip(str(self.config.download_dir))
+            self._refresh_library()
+            self._resize_animated()
 
     def start_download(self) -> None:
         url = self.url_edit.text().strip()
@@ -1257,12 +1271,7 @@ class PopupWindow(QWidget):
             dl.start()
 
         self.url_edit.clear()
-        # ridimensiona popup
-        new_geom = self._target_geometry()
-        self._anim.stop()
-        self._anim.setStartValue(self.geometry())
-        self._anim.setEndValue(new_geom)
-        self._anim.start()
+        self._resize_animated()
 
     @Slot(int, float, str)
     def _on_progress(self, row_id: int, pct: float, status: str) -> None:
@@ -1279,7 +1288,10 @@ class PopupWindow(QWidget):
         if dl:
             dl.deleteLater()
         if ok and file_path:
-            self._library_paths.add(str(Path(file_path).resolve()))
+            # la riga ora è in libreria: al suo posto, e una sola volta se il
+            # file c'era già
+            self._refresh_library()
+            self._resize_animated()
         else:
             self.download_failed.emit()
         # segnale all'app principale per la notifica di sistema
@@ -1302,10 +1314,15 @@ class PopupWindow(QWidget):
 
     @Slot(int)
     def _dismiss_row(self, row_id: int) -> None:
-        row = self._rows.pop(row_id, None)
+        row = self._rows.get(row_id)
         if row:
-            row.setParent(None)
-            row.deleteLater()
+            self._remove_row(row)
+            self._resize_animated()
+
+    def _remove_row(self, row: DownloadRow) -> None:
+        self._rows.pop(row.row_id, None)
+        row.setParent(None)
+        row.deleteLater()
 
     def shutdown(self) -> None:
         """All'uscita: termina i download ancora in corso."""
@@ -1346,6 +1363,10 @@ class PopupWindow(QWidget):
     def _play_file(self, file_path: str) -> None:
         if not file_path:
             return
+        if not Path(file_path).exists():  # cancellato fuori da Cove
+            self._refresh_library()
+            self._resize_animated()
+            return
         self.player.load_and_play(file_path)
 
     @Slot(str)
@@ -1362,58 +1383,68 @@ class PopupWindow(QWidget):
         if box.clickedButton() is not delete_btn:
             return
         key = str(path.resolve())
-        rows = [(rid, row) for rid, row in self._rows.items()
+        rows = [row for row in self._rows.values()
                 if row.file_path and str(Path(row.file_path).resolve()) == key]
         self.player.release(file_path)
         try:
             path.unlink(missing_ok=True)
         except OSError as e:
-            for _, row in rows:
+            for row in rows:
                 row.show_error(f"Impossibile eliminare: {e.strerror or e}")
             return
-        self._library_paths.discard(key)
-        for rid, row in rows:  # rimuovi anche la riga
-            row.setParent(None)
-            row.deleteLater()
-            self._rows.pop(rid, None)
+        for row in rows:  # rimuovi anche la riga
+            self._remove_row(row)
+        self._resize_animated()
+
+    def _library_files(self) -> list[Path]:
+        """File della libreria nell'ordine del pannello: quelli della cartella
+        di download dal più recente, poi i suoni inclusi."""
+        builtin = [BUILTIN_DIR / name for name in BUILTIN_SOUNDS if (BUILTIN_DIR / name).is_file()]
+        skip = {p.resolve() for p in builtin}
+
+        def mtime(p: Path) -> float:
+            try:
+                return p.stat().st_mtime
+            except OSError:
+                return 0.0
+
+        try:
+            files = [p for p in self.config.download_dir.iterdir()
+                     if p.is_file() and p.suffix.lower() in self.AUDIO_EXTS and p.resolve() not in skip]
+        except OSError:  # cartella sparita o non raggiungibile
+            files = []
+        files.sort(key=mtime, reverse=True)
+        return files + builtin
 
     def _refresh_library(self) -> None:
-        """Scansiona la cartella di download e aggiunge righe per i file
-        non ancora presenti nella lista."""
-        d = self.config.download_dir
-        if not d.exists():
-            return
-        try:
-            files = [p for p in d.iterdir()
-                     if p.is_file() and p.suffix.lower() in self.AUDIO_EXTS]
-        except OSError:
-            return
-        # ordina per data di modifica decrescente (più recenti in alto)
-        files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
-        for p in files:
-            key = str(p.resolve())
-            if key in self._library_paths:
-                continue
-            self._library_paths.add(key)
-            row_id = self._next_row_id
-            self._next_row_id += 1
-            row = DownloadRow(row_id, existing_file=str(p))
-            self._connect_row(row)
-            self._rows[row_id] = row
-            # inserisci prima dello stretch finale ma dopo i download attivi
-            insert_at = self._first_library_index()
-            self.list_layout.insertWidget(insert_at, row)
-
-    def _first_library_index(self) -> int:
-        """Indice di inserimento per le righe libreria: dopo tutti i download
-        attivi (che stanno in cima) e prima dello stretch."""
-        idx = 0
-        for i in range(self.list_layout.count()):
-            item = self.list_layout.itemAt(i)
-            w = item.widget()
-            if isinstance(w, DownloadRow) and not w.is_library:
-                idx = i + 1
-        return idx
+        """Allinea le righe della libreria ai file su disco: aggiunge i nuovi,
+        toglie quelli spariti (anche se cancellati fuori da Cove, o di una
+        cartella precedente) e riordina. Le righe dei download in corso o
+        falliti restano in cima."""
+        current: dict[str, DownloadRow] = {}
+        for row in [r for r in self._rows.values() if r.is_library]:
+            key = str(Path(row.file_path).resolve())
+            if key in current:  # stesso file scaricato di nuovo: basta una riga
+                self._remove_row(row)
+            else:
+                current[key] = row
+        ordered = []
+        for p in self._library_files():
+            row = current.pop(str(p.resolve()), None)
+            if row is None:
+                row = DownloadRow(self._next_row_id, existing_file=str(p))
+                self._next_row_id += 1
+                self._connect_row(row)
+                self._rows[row.row_id] = row
+            ordered.append(row)
+        for row in current.values():
+            self._remove_row(row)
+        # fuori tutte le righe di libreria, poi dentro in ordine sotto le altre
+        for row in ordered:
+            self.list_layout.removeWidget(row)
+        top = sum(1 for r in self._rows.values() if not r.is_library)
+        for i, row in enumerate(ordered):
+            self.list_layout.insertWidget(top + i, row)
 
     # nascondi se clicco fuori
     def focusOutEvent(self, event) -> None:
