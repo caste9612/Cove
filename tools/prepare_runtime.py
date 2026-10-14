@@ -1,14 +1,16 @@
-"""Prepara la cartella runtime/ con Python embedded + PySide6 + yt-dlp.
+"""Prepara la cartella runtime/ con Python embedded + PySide6 + yt-dlp + winrt.
 
-Eseguito una volta (e ogni volta che si aggiornano le dipendenze).
-runtime/ va versionato nel repo per build riproducibili e installazione
-veloce per gli utenti finali.
+runtime/ non è versionato: si crea con questo script prima della prima build
+e ogni volta che si aggiornano le dipendenze. Python ha versione e hash fissi,
+i pacchetti versioni esatte, così due build danno lo stesso runtime.
 """
 from __future__ import annotations
 
 import argparse
+import hashlib
 import shutil
 import subprocess
+import sys
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -17,18 +19,24 @@ ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / "runtime"
 
 # Python embeddable ufficiale. La 3.14 riceve correzioni fino a ottobre 2027;
-# PySide6 6.10 e winrt 3.2 la supportano.
+# PySide6 6.10 e winrt 3.2 la supportano. Per aggiornarla cambiare entrambe le
+# righe: l'hash è quello dello zip scaricato da python.org.
 PY_VER = "3.14.8"
+EMBED_SHA256 = "a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310"
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-amd64.zip"
 
-# Pacchetti runtime
+# Pacchetti runtime a versione esatta, dipendenze comprese: cambiarle è un
+# aggiornamento voluto. yt-dlp no: conviene l'ultimo al momento della build,
+# e comunque Cove lo aggiorna da sé da PyPI (ytdlp/ accanto all'app).
 RUNTIME_REQS = [
-    "PySide6==6.10.*",
+    "PySide6==6.10.3",
     "yt-dlp",
     # Controlli multimediali di Windows (SMTC) per i tasti Play/Pausa
-    "winrt-Windows.Media.Playback==3.2.*",
-    "winrt-Windows.Media==3.2.*",
-    "winrt-Windows.Foundation==3.2.*",
+    "winrt-Windows.Media.Playback==3.2.1",
+    "winrt-Windows.Media==3.2.1",
+    "winrt-Windows.Foundation==3.2.1",
+    "winrt-runtime==3.2.1",
+    "typing_extensions==4.16.0",
 ]
 
 # Pacchetti / cartelle da rimuovere dopo l'install per ridurre dimensione
@@ -88,12 +96,16 @@ PRUNE_PLUGINS = [
 
 
 def download_embed() -> Path:
-    print(f"Scarico {EMBED_URL} ...")
     dst = ROOT / "build" / f"python-{PY_VER}-embed.zip"
     dst.parent.mkdir(parents=True, exist_ok=True)
     if not dst.exists():
+        print(f"Scarico {EMBED_URL} ...")
         with urllib.request.urlopen(EMBED_URL) as r:
             dst.write_bytes(r.read())
+    digest = hashlib.sha256(dst.read_bytes()).hexdigest()
+    if digest != EMBED_SHA256:
+        dst.unlink()
+        sys.exit(f"SHA-256 inatteso per {dst.name}: {digest}\n(atteso {EMBED_SHA256})")
     return dst
 
 

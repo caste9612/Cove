@@ -57,10 +57,18 @@ py -3.14 -m venv .venv
 pip install -r requirements.txt
 python app.py                        # run from source
 
-python tools\prepare_runtime.py      # embedded runtime (once, and after updating the dependencies)
+python tools\prepare_runtime.py      # embedded runtime in runtime\ (before the first build)
 python tools\build.py --installer    # installer in dist\Cove-Setup-X.Y.Z.exe
 python tools\make_presets.py         # regenerate the built-in sounds
 python tools\make_icon.py            # regenerate the icon
+```
+
+To publish a release, set the version in `VERSION`, build the installer and attach it to a GitHub release
+with the same tag:
+
+```powershell
+python tools\build.py --installer
+gh release create vX.Y.Z dist\Cove-Setup-X.Y.Z.exe --title "Cove X.Y.Z"
 ```
 
 How it is put together:
@@ -68,7 +76,8 @@ How it is put together:
 - `Cove.exe` is a small launcher (PyInstaller, without Qt) that starts `runtime\pythonw.exe app.py`. This
   avoids DLL clashes on PCs with Anaconda in the PATH, whose old `msvcp140`/`concrt140` collide with PySide6.
 - `runtime/` is the official embedded Python with PySide6, yt-dlp and the WinRT media packages, without the
-  Qt modules and the development files Cove doesn't use (about 105 MB instead of 700).
+  Qt modules and the development files Cove doesn't use (about 105 MB instead of 700). It isn't versioned:
+  `tools/prepare_runtime.py` builds it with pinned versions and checks the hash of the Python zip.
 - `app.py` plays Opus and WebM through QtMultimedia's FFmpeg backend, so it doesn't depend on the codecs
   installed in Windows.
 - Each download runs yt-dlp in a separate process. Once a day Cove checks PyPI and installs a newer
@@ -82,7 +91,7 @@ Cove/
 ├── app.py            # the app (PySide6)
 ├── launcher.py       # the wrapper compiled into Cove.exe
 ├── audio/            # the built-in sounds
-├── runtime/          # embedded Python 3.14 + PySide6 + yt-dlp + winrt (versioned)
+├── runtime/          # embedded Python 3.14 + PySide6 + yt-dlp + winrt (not versioned)
 ├── tools/            # build, runtime, presets and icon scripts
 ├── cove.iss          # Inno Setup script
 └── VERSION
