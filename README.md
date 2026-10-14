@@ -34,7 +34,9 @@ login.
 - **Original quality**: the audio is kept in its original format (Opus, about 160 kbps), without being
   converted again. A link copied to the clipboard is offered when the panel opens.
 - **Mini player**: play, pause, seek and volume inside the panel.
-- **Media keys**: the play and pause keys of keyboards and headphones control Cove from anywhere.
+- **Media keys**: the play and pause keys of keyboards and headphones control Cove from anywhere, and
+  still reach other players when Cove isn't the one playing. Cove also shows up in the Windows media
+  controls with the title of the track.
 - **Library**: every downloaded file stays available in the panel. Everything lives in the installation
   folder, nothing in `Music` or `AppData`.
 - **Keeps working**: yt-dlp, the downloader, updates itself from PyPI, so a change on YouTube's side
@@ -63,14 +65,15 @@ How it is put together:
 
 - `Cove.exe` is a small launcher (PyInstaller, without Qt) that starts `runtime\pythonw.exe app.py`. This
   avoids DLL clashes on PCs with Anaconda in the PATH, whose old `msvcp140`/`concrt140` collide with PySide6.
-- `runtime/` is the official embedded Python with PySide6 and yt-dlp, without the Qt modules Cove doesn't use
-  (about 305 MB instead of 700).
+- `runtime/` is the official embedded Python with PySide6, yt-dlp and the WinRT media packages, without the
+  Qt modules Cove doesn't use (about 305 MB instead of 700).
 - `app.py` plays Opus and WebM through QtMultimedia's FFmpeg backend, so it doesn't depend on the codecs
   installed in Windows.
 - Each download runs yt-dlp in a separate process. Once a day Cove checks PyPI and installs a newer
   yt-dlp, with `yt-dlp-ejs`, in `ytdlp\` next to the app; the next download uses it. If
   [Deno](https://deno.com) is installed, yt-dlp uses it for YouTube's JavaScript challenges.
-- The media keys go through `RegisterHotKey` and a `QAbstractNativeEventFilter` on `WM_HOTKEY`.
+- The media keys go through the System Media Transport Controls of Windows (WinRT, `winrt-*` packages):
+  Windows sends them to the app that is playing.
 
 ```
 Cove/

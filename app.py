@@ -94,9 +94,8 @@ import zipfile
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
-    Qt, QAbstractNativeEventFilter, QObject, QPoint, QPointF, QProcess,
-    QProcessEnvironment, QPropertyAnimation, QRect, QSize, QUrl, QTimer,
-    QVariantAnimation, Signal, Slot,
+    Qt, QObject, QPoint, QPointF, QProcess, QProcessEnvironment, QPropertyAnimation,
+    QRect, QSize, QUrl, QTimer, QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
     QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap,
@@ -746,6 +745,8 @@ class PlayerWidget(QFrame):
     """Mini player audio integrato. Usa QMediaPlayer con backend FFmpeg."""
 
     loop_changed = Signal(bool)
+    track_changed = Signal(str)                          # titolo del brano caricato
+    state_changed = Signal(QMediaPlayer.PlaybackState)
 
     FADE_IN_MS = 400
 
@@ -874,6 +875,7 @@ class PlayerWidget(QFrame):
         self.track_lbl.setToolTip(self._title_full)
         self._player.setSource(QUrl.fromLocalFile(str(Path(file_path).resolve())))
         self.play_btn.setEnabled(True)
+        self.track_changed.emit(Path(file_path).stem)
         self._play()
 
     def toggle_play(self) -> None:
@@ -882,8 +884,20 @@ class PlayerWidget(QFrame):
         else:
             self._play()
 
+    def play(self) -> None:
+        if not self._player.source().isEmpty():
+            self._play()
+
+    def pause(self) -> None:
+        self._player.pause()
+
     def stop(self) -> None:
         self._player.stop()
+
+    def seek_relative(self, ms: int) -> None:
+        dur = self._player.duration()
+        if dur > 0:
+            self._player.setPosition(max(0, min(self._player.position() + ms, dur)))
 
     def set_loop(self, on: bool) -> None:
         """Imposta la ripetizione senza emettere loop_changed."""
@@ -945,6 +959,7 @@ class PlayerWidget(QFrame):
             self._fade.start()
         else:
             self.play_btn.setIcon(_filled_play_icon(18))
+        self.state_changed.emit(state)
 
     @Slot(QMediaPlayer.Error, str)
     def _on_error(self, err, msg: str) -> None:
@@ -1380,64 +1395,66 @@ def QEasingCurve_OutCubic():
     return c
 
 
-# ============================ Hotkey multimediali globali ============================
+# ============================ Tasti multimediali ============================
 
-# Permette di controllare l'app coi tasti Play/Pause delle cuffie e tastiere
-# multimediali. Su Windows usiamo RegisterHotKey + WM_HOTKEY intercettato
-# dal native event filter di Qt.
+# I tasti multimediali di tastiere e cuffie passano dai controlli multimediali
+# di Windows (SMTC): Windows li manda alla sessione che sta suonando, quindi
+# Cove non li toglie alle altre app, e compare nel riquadro multimediale di
+# Windows con il titolo del brano. Il MediaPlayer WinRT non riproduce nulla:
+# serve solo a ottenere un SMTC per un'app desktop.
 
-if sys.platform == "win32":
-    import ctypes
-    from ctypes import wintypes
+class MediaControls(QObject):
+    """SMTC di Windows. I pulsanti arrivano su un thread WinRT: i segnali Qt
+    li portano nel thread principale."""
 
-    _user32 = ctypes.WinDLL("user32", use_last_error=True)
-    _user32.RegisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int, wintypes.UINT, wintypes.UINT]
-    _user32.RegisterHotKey.restype = wintypes.BOOL
-    _user32.UnregisterHotKey.argtypes = [wintypes.HWND, ctypes.c_int]
-    _user32.UnregisterHotKey.restype = wintypes.BOOL
+    play = Signal()
+    pause = Signal()
+    stop = Signal()
+    next = Signal()
+    previous = Signal()
 
-    WM_HOTKEY = 0x0312
-    VK_MEDIA_NEXT_TRACK = 0xB0
-    VK_MEDIA_PREV_TRACK = 0xB1
-    VK_MEDIA_STOP       = 0xB2
-    VK_MEDIA_PLAY_PAUSE = 0xB3
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        from winrt.windows.media import MediaPlaybackType
+        from winrt.windows.media import SystemMediaTransportControlsButton as Button
+        from winrt.windows.media.playback import MediaPlayer
 
-    class MediaKeyFilter(QAbstractNativeEventFilter):
-        def __init__(self):
-            super().__init__()
-            self.mapping: dict[int, callable] = {}
+        self._mp = MediaPlayer()
+        self._mp.command_manager.is_enabled = False
+        smtc = self._mp.system_media_transport_controls
+        smtc.is_play_enabled = smtc.is_pause_enabled = smtc.is_stop_enabled = True
+        smtc.is_next_enabled = smtc.is_previous_enabled = True
+        smtc.display_updater.type = MediaPlaybackType.MUSIC
+        self._buttons = {Button.PLAY: self.play, Button.PAUSE: self.pause, Button.STOP: self.stop,
+                         Button.NEXT: self.next, Button.PREVIOUS: self.previous}
+        self._token = smtc.add_button_pressed(self._on_button)
+        self._smtc = smtc
 
-        def nativeEventFilter(self, eventType, message):
-            if eventType in ("windows_generic_MSG", b"windows_generic_MSG"):
-                msg = wintypes.MSG.from_address(int(message))
-                if msg.message == WM_HOTKEY:
-                    cb = self.mapping.get(int(msg.wParam))
-                    if cb:
-                        cb()
-                        return True, 0
-            return False, 0
+    def _on_button(self, _sender, args) -> None:
+        sig = self._buttons.get(args.button)
+        if sig:
+            sig.emit()
 
-    def register_media_hotkeys(callbacks: dict) -> MediaKeyFilter | None:
-        """callbacks: { VK_MEDIA_*: callable }. Restituisce il filtro,
-        oppure None se nessun hotkey è stato registrato."""
-        filt = MediaKeyFilter()
-        registered = 0
-        for vk, fn in callbacks.items():
-            if _user32.RegisterHotKey(None, vk, 0, vk):
-                filt.mapping[vk] = fn
-                registered += 1
-        return filt if registered else None
+    @Slot(str)
+    def set_track(self, title: str) -> None:
+        # attivo solo dal primo brano: senza, Windows mostrerebbe una sessione vuota
+        self._smtc.is_enabled = True
+        props = self._smtc.display_updater.music_properties
+        props.title = title
+        props.artist = "Cove"
+        self._smtc.display_updater.update()
 
-    def unregister_media_hotkeys(filt: "MediaKeyFilter") -> None:
-        for vk in list(filt.mapping):
-            _user32.UnregisterHotKey(None, vk)
-        filt.mapping.clear()
-else:
-    def register_media_hotkeys(callbacks):  # type: ignore[no-redef]
-        return None
-    def unregister_media_hotkeys(filt):  # type: ignore[no-redef]
-        pass
-    VK_MEDIA_PLAY_PAUSE = VK_MEDIA_STOP = VK_MEDIA_NEXT_TRACK = VK_MEDIA_PREV_TRACK = 0  # type: ignore
+    @Slot(QMediaPlayer.PlaybackState)
+    def set_state(self, state: QMediaPlayer.PlaybackState) -> None:
+        from winrt.windows.media import MediaPlaybackStatus as Status
+        self._smtc.playback_status = {
+            QMediaPlayer.PlayingState: Status.PLAYING,
+            QMediaPlayer.PausedState: Status.PAUSED,
+        }.get(state, Status.STOPPED)
+
+    def close(self) -> None:
+        self._smtc.remove_button_pressed(self._token)
+        self._smtc.is_enabled = False
 
 
 # ============================ Main ============================
@@ -1504,35 +1521,27 @@ def main() -> int:
     update_timer.start(6 * 3600 * 1000)
     app.aboutToQuit.connect(popup.shutdown)
 
-    # Hotkey multimediali globali (Play/Pause delle cuffie, tastiere multimediali)
+    # Tasti multimediali di tastiere e cuffie, tramite i controlli di Windows
     player = popup.player
-
-    def _next_track():
-        # Niente coda al momento: avanti = +10s
-        p = player._player.position()
-        d = player._player.duration()
-        if d > 0:
-            player._player.setPosition(min(p + 10000, d))
-
-    def _prev_track():
-        p = player._player.position()
-        player._player.setPosition(max(0, p - 10000))
-
-    media_filter = register_media_hotkeys({
-        VK_MEDIA_PLAY_PAUSE: player.toggle_play,
-        VK_MEDIA_STOP: player.stop,
-        VK_MEDIA_NEXT_TRACK: _next_track,
-        VK_MEDIA_PREV_TRACK: _prev_track,
-    })
-    if media_filter:
-        app.installNativeEventFilter(media_filter)
-        app.aboutToQuit.connect(lambda: unregister_media_hotkeys(media_filter))
-        app.media_filter_ref = media_filter  # tieni la referenza viva
+    try:
+        controls = MediaControls(app)
+    except Exception as e:  # pacchetti winrt assenti o SMTC non disponibile
+        print(f"[smtc] tasti multimediali non disponibili: {type(e).__name__}: {e}", file=sys.stderr)
+    else:
+        controls.play.connect(player.play)
+        controls.pause.connect(player.pause)
+        controls.stop.connect(player.stop)
+        # Niente coda al momento: avanti/indietro = ±10 s
+        controls.next.connect(lambda: player.seek_relative(10000))
+        controls.previous.connect(lambda: player.seek_relative(-10000))
+        player.track_changed.connect(controls.set_track)
+        player.state_changed.connect(controls.set_state)
+        app.aboutToQuit.connect(controls.close)
 
     tray.show()
     tray.showMessage(
         "Cove attivo",
-        "Tasti Play/Pausa delle cuffie attivi. Click sull'icona per il pannello.",
+        "Click sull'icona per aprire il pannello.",
         QSystemTrayIcon.Information,
         2500,
     )

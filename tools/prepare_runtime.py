@@ -25,6 +25,10 @@ EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-a
 RUNTIME_REQS = [
     "PySide6==6.10.*",
     "yt-dlp",
+    # Controlli multimediali di Windows (SMTC) per i tasti Play/Pausa
+    "winrt-Windows.Media.Playback==3.2.*",
+    "winrt-Windows.Media==3.2.*",
+    "winrt-Windows.Foundation==3.2.*",
 ]
 
 # Pacchetti / cartelle da rimuovere dopo l'install per ridurre dimensione
