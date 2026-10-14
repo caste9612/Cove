@@ -48,11 +48,12 @@ import threading
 import time
 import urllib.request
 import zipfile
+from contextlib import contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
-    Qt, QEasingCurve, QObject, QPointF, QProcess, QProcessEnvironment,
+    Qt, QEasingCurve, QEvent, QObject, QPointF, QProcess, QProcessEnvironment,
     QPropertyAnimation, QRect, QRectF, QSize, QUrl, QTimer, QVariantAnimation,
     Signal, Slot,
 )
@@ -1125,6 +1126,9 @@ class PopupWindow(QWidget):
         self._anim.setEasingCurve(QEasingCurve(QEasingCurve.OutCubic))
         self._anim.finished.connect(self._on_anim_finished)
         self._closing = False
+        # Chiusura automatica quando il pannello perde il focus (click fuori)
+        self._dialog_open = False   # dialoghi del pannello: non lo chiudono
+        self._auto_hidden_at = 0.0  # time.monotonic() dell'ultima chiusura automatica
 
         # Popola la libreria all'avvio
         self._refresh_library()
@@ -1195,10 +1199,40 @@ class PopupWindow(QWidget):
             self.closed.emit()
 
     def toggle(self) -> None:
+        # Il click sull'icona del tray toglie prima il focus al pannello, che
+        # si chiude da solo: lo stesso click non deve riaprirlo.
+        if time.monotonic() - self._auto_hidden_at < 0.5:
+            return
         if self.isVisible() and not self._closing:
             self.hide_animated()
         else:
             self.show_animated()
+
+    def event(self, e) -> bool:
+        if e.type() == QEvent.WindowDeactivate and self.isVisible() and not self._closing:
+            # click fuori dal pannello: il controllo vero avviene a eventi
+            # consegnati, quando si sa chi ha preso il focus
+            QTimer.singleShot(0, self._hide_if_inactive)
+        return super().event(e)
+
+    def _hide_if_inactive(self) -> None:
+        if self._dialog_open or self.isActiveWindow() or QApplication.activeModalWidget():
+            return
+        if self.isVisible() and not self._closing:
+            self._auto_hidden_at = time.monotonic()
+            self.hide_animated()
+
+    @contextmanager
+    def _dialog(self):
+        """Mentre è aperto un dialogo del pannello (scelta cartella, conferma)
+        il focus passa a lui: il pannello non si chiude e poi lo riprende."""
+        self._dialog_open = True
+        try:
+            yield
+        finally:
+            self._dialog_open = False
+            self.raise_()
+            self.activateWindow()
 
     def reveal(self) -> None:
         """Mostra il pannello, o lo porta in primo piano se è già aperto."""
@@ -1243,7 +1277,9 @@ class PopupWindow(QWidget):
         self.player.load(self.config.last_track)
 
     def choose_folder(self) -> None:
-        d = QFileDialog.getExistingDirectory(self, "Cartella di destinazione", str(self.config.download_dir))
+        with self._dialog():
+            d = QFileDialog.getExistingDirectory(self, "Cartella di destinazione",
+                                                 str(self.config.download_dir))
         if d:
             self.config.download_dir = Path(d)
             self.config.save()
@@ -1396,7 +1432,8 @@ class PopupWindow(QWidget):
         box.setWindowFlag(Qt.WindowStaysOnTopHint)  # come il pannello
         delete_btn = box.addButton("Elimina", QMessageBox.DestructiveRole)
         box.setDefaultButton(box.addButton("Annulla", QMessageBox.RejectRole))
-        box.exec()
+        with self._dialog():
+            box.exec()
         if box.clickedButton() is not delete_btn:
             return
         key = str(path.resolve())
