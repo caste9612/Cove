@@ -1,8 +1,10 @@
 """Genera i preset audio versionati nel repo.
 
 Sono tutti procedurali (white/pink/brown noise + filtri) → zero copyright,
-file piccoli (~3-5 MB ognuno per 10 minuti in Opus a 96 kbps), loopabili
-(fade-in/fade-out brevi sugli estremi per evitare click).
+file piccoli (~5 MB ognuno per 10 minuti in Opus a 96 kbps) e loop senza
+stacchi: ogni preset è generato con XFADE secondi in più e la coda viene
+dissolta sulla testa, così la fine del file prosegue nell'inizio e il player
+può ripeterlo senza salti di volume né click.
 """
 from __future__ import annotations
 
@@ -41,42 +43,56 @@ def run(args: list[str]) -> None:
 
 
 DURATION = 600  # 10 minuti
+XFADE = 5       # secondi di dissolvenza coda → testa
 BITRATE = "96k"   # opus 96 kbps è già trasparente per il noise
 
-# (nome_file, descrizione_filter)
+# (nome_file, sorgente + filtri). {d} = durata generata, {seed} = seme del
+# PRNG: con lo stesso seme anoisesrc produce sempre gli stessi campioni.
 PRESETS = [
     # Phon (white noise) — suono asciugacapelli classico
     ("phon.opus",
-     "anoisesrc=color=white:duration={d}:amplitude=0.4,"
-     "highpass=f=200,lowpass=f=8000,"
-     "afade=t=in:st=0:d=1,afade=t=out:st={fo}:d=1"),
+     "anoisesrc=color=white:duration={d}:amplitude=0.4:seed={seed},"
+     "highpass=f=200,lowpass=f=8000"),
 
     # Phon dolce (pink noise) — più rilassante
     ("phon2.opus",
-     "anoisesrc=color=pink:duration={d}:amplitude=0.5,"
-     "afade=t=in:st=0:d=1,afade=t=out:st={fo}:d=1"),
+     "anoisesrc=color=pink:duration={d}:amplitude=0.5:seed={seed}"),
 
     # Drone (brown noise) — basso e ronzio caldo, tipo refrigeratore
     ("drone.opus",
-     "anoisesrc=color=brown:duration={d}:amplitude=0.7,"
-     "afade=t=in:st=0:d=1,afade=t=out:st={fo}:d=1"),
+     "anoisesrc=color=brown:duration={d}:amplitude=0.7:seed={seed}"),
 
     # Pioggia simulata: white noise filtrato per imitare le gocce
     ("pioggia.opus",
-     "anoisesrc=color=white:duration={d}:amplitude=0.5,"
+     "anoisesrc=color=white:duration={d}:amplitude=0.5:seed={seed},"
      "highpass=f=1500,lowpass=f=12000,"
-     "tremolo=f=8:d=0.3,"
-     "afade=t=in:st=0:d=1,afade=t=out:st={fo}:d=1"),
+     "tremolo=f=8:d=0.3"),
 ]
 
 
+def loop_graph(source: str, seed: int) -> str:
+    """Filtergraph che produce DURATION secondi ripetibili senza stacchi.
+
+    La sorgente è istanziata due volte con lo stesso seme, quindi i due rami
+    sono identici: 'tail' sono i secondi [DURATION, DURATION + XFADE), 'body'
+    i primi DURATION. acrossfade sovrappone tail all'inizio di body (curve a
+    potenza costante, il rumore dei due rami non è correlato): il file inizia
+    con la naturale continuazione del suo ultimo campione.
+    """
+    src = source.format(d=DURATION + XFADE, seed=seed)
+    return (
+        f"{src},atrim=start={DURATION},asetpts=PTS-STARTPTS[tail];"
+        f"{src},atrim=end={DURATION},asetpts=PTS-STARTPTS[body];"
+        f"[tail][body]acrossfade=d={XFADE}:c1=qsin:c2=qsin[out]"
+    )
+
+
 def main() -> None:
-    fade_out_start = DURATION - 1
-    for name, filt_tpl in PRESETS:
+    for seed, (name, source) in enumerate(PRESETS, start=1):
         out = OUT / name
-        filt = filt_tpl.format(d=DURATION, fo=fade_out_start)
         run([
-            FFMPEG, "-y", "-f", "lavfi", "-i", filt,
+            FFMPEG, "-y", "-filter_complex", loop_graph(source, seed),
+            "-map", "[out]",
             "-ac", "2", "-ar", "48000",
             "-c:a", "libopus", "-b:a", BITRATE,
             "-application", "audio",

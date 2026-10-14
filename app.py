@@ -86,10 +86,11 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import (
     Qt, QAbstractNativeEventFilter, QObject, QPoint, QPointF, QPropertyAnimation,
-    QRect, QSize, QUrl, QThread, QTimer, Signal, Slot,
+    QRect, QSize, QUrl, QThread, QTimer, QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QGuiApplication, QIcon, QPainter, QPixmap, QPolygonF,
+    QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap,
+    QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtWidgets import (
@@ -125,22 +126,27 @@ YT_URL_RE = re.compile(
 @dataclass
 class Config:
     download_dir: Path = DEFAULT_DOWNLOAD_DIR
+    loop: bool = True
 
     @classmethod
     def load(cls) -> "Config":
         if CONFIG_PATH.exists():
             try:
                 data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-                return cls(download_dir=Path(data.get("download_dir", str(DEFAULT_DOWNLOAD_DIR))))
+                return cls(
+                    download_dir=Path(data.get("download_dir", str(DEFAULT_DOWNLOAD_DIR))),
+                    loop=bool(data.get("loop", True)),
+                )
             except Exception:
                 pass
         return cls()
 
     def save(self) -> None:
-        CONFIG_PATH.write_text(
-            json.dumps({"download_dir": str(self.download_dir)}, indent=2),
-            encoding="utf-8",
-        )
+        data = {"download_dir": str(self.download_dir), "loop": self.loop}
+        try:
+            CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        except OSError as e:
+            print(f"[config] salvataggio fallito: {e}", file=sys.stderr)
 
 
 # ============================ Icona generata ============================
@@ -229,6 +235,32 @@ def _volume_icon(size: int = 16, fg: str = "#ff8a3d", muted: bool = False) -> QI
         pen2 = p.pen(); pen2.setWidthF(max(1.2, size / 12)); p.setPen(pen2)
         p.drawLine(int(size * 0.65), int(size * 0.35), int(size * 0.85), int(size * 0.65))
         p.drawLine(int(size * 0.85), int(size * 0.35), int(size * 0.65), int(size * 0.65))
+    p.end()
+    return QIcon(pix)
+
+
+def _repeat_icon(size: int = 16, fg: str = "#ff8a3d") -> QIcon:
+    pix = QPixmap(size, size); pix.fill(Qt.transparent)
+    p = QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
+    pen = p.pen(); pen.setColor(QColor(fg)); pen.setWidthF(max(1.2, size / 11))
+    pen.setCapStyle(Qt.RoundCap); p.setPen(pen)
+    s = size / 16
+    # due frecce che chiudono un anello: in alto verso destra, in basso verso sinistra
+    path = QPainterPath()
+    path.moveTo(3 * s, 9 * s)
+    path.lineTo(3 * s, 7 * s)
+    path.quadTo(3 * s, 4.5 * s, 5.5 * s, 4.5 * s)
+    path.lineTo(11 * s, 4.5 * s)
+    path.moveTo(13 * s, 7 * s)
+    path.lineTo(13 * s, 9 * s)
+    path.quadTo(13 * s, 11.5 * s, 10.5 * s, 11.5 * s)
+    path.lineTo(5 * s, 11.5 * s)
+    p.drawPath(path)
+    p.setPen(Qt.NoPen); p.setBrush(QColor(fg))
+    p.drawPolygon(QPolygonF([QPointF(10.5 * s, 2.2 * s), QPointF(14 * s, 4.5 * s),
+                             QPointF(10.5 * s, 6.8 * s)]))
+    p.drawPolygon(QPolygonF([QPointF(5.5 * s, 9.2 * s), QPointF(2 * s, 11.5 * s),
+                             QPointF(5.5 * s, 13.8 * s)]))
     p.end()
     return QIcon(pix)
 
@@ -446,6 +478,10 @@ def _fmt_time(ms: int) -> str:
 class PlayerWidget(QFrame):
     """Mini player audio integrato. Usa QMediaPlayer con backend FFmpeg."""
 
+    loop_changed = Signal(bool)
+
+    FADE_IN_MS = 400
+
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("Player")
@@ -482,6 +518,14 @@ class PlayerWidget(QFrame):
         self._audio.setVolume(0.7)
         self._user_seeking = False
         self._title_full = ""
+
+        # Dissolvenza in entrata a ogni avvio/ripresa: i preset sono loop senza
+        # fade nel file, quindi senza questa partirebbero di colpo.
+        self._fade = QVariantAnimation(self)
+        self._fade.setDuration(self.FADE_IN_MS)
+        self._fade.setStartValue(0.0)
+        self._fade.setEndValue(1.0)
+        self._fade.valueChanged.connect(self._on_fade_step)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
@@ -520,6 +564,15 @@ class PlayerWidget(QFrame):
         self.play_btn.clicked.connect(self.toggle_play)
         ctrl_row.addWidget(self.play_btn)
 
+        self.loop_btn = QPushButton()
+        self.loop_btn.setObjectName("flat")
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setIconSize(QSize(16, 16))
+        self.loop_btn.setCursor(Qt.PointingHandCursor)
+        self.loop_btn.toggled.connect(self._on_loop_toggled)
+        ctrl_row.addWidget(self.loop_btn)
+        self.set_loop(True)
+
         ctrl_row.addStretch(1)
 
         self.vol_icon_btn = QPushButton()
@@ -554,18 +607,45 @@ class PlayerWidget(QFrame):
         self.track_lbl.setToolTip(self._title_full)
         self._player.setSource(QUrl.fromLocalFile(str(Path(file_path).resolve())))
         self.play_btn.setEnabled(True)
-        self._player.play()
+        self._play()
 
     def toggle_play(self) -> None:
         if self._player.playbackState() == QMediaPlayer.PlayingState:
             self._player.pause()
         else:
-            self._player.play()
+            self._play()
 
     def stop(self) -> None:
         self._player.stop()
 
+    def set_loop(self, on: bool) -> None:
+        """Imposta la ripetizione senza emettere loop_changed."""
+        self.loop_btn.blockSignals(True)
+        self.loop_btn.setChecked(on)
+        self.loop_btn.blockSignals(False)
+        self._apply_loop(on)
+
     # ---- internals ----
+
+    def _play(self) -> None:
+        # Volume a zero finché il player non entra in PlayingState: lì
+        # _on_state avvia la dissolvenza fino al valore dello slider.
+        if self._player.playbackState() != QMediaPlayer.PlayingState:
+            self._fade.stop()
+            self._audio.setVolume(0.0)
+        self._player.play()
+
+    def _on_fade_step(self, k: float) -> None:
+        self._audio.setVolume(self.vol_slider.value() / 100.0 * k)
+
+    def _on_loop_toggled(self, on: bool) -> None:
+        self._apply_loop(on)
+        self.loop_changed.emit(on)
+
+    def _apply_loop(self, on: bool) -> None:
+        self._player.setLoops(QMediaPlayer.Loops.Infinite if on else QMediaPlayer.Loops.Once)
+        self.loop_btn.setIcon(_repeat_icon(16, "#ff8a3d" if on else "#6e4d34"))
+        self.loop_btn.setToolTip("Ripetizione attiva" if on else "Ripetizione disattivata")
 
     def _apply_elided_title(self) -> None:
         fm = self.track_lbl.fontMetrics()
@@ -595,6 +675,7 @@ class PlayerWidget(QFrame):
     def _on_state(self, state) -> None:
         if state == QMediaPlayer.PlayingState:
             self.play_btn.setIcon(_filled_pause_icon(18))
+            self._fade.start()
         else:
             self.play_btn.setIcon(_filled_play_icon(18))
 
@@ -616,6 +697,7 @@ class PlayerWidget(QFrame):
         self._update_time_label(value, self._player.duration())
 
     def _on_volume_changed(self, value: int) -> None:
+        self._fade.stop()
         self._audio.setVolume(value / 100.0)
         self._audio.setMuted(False)
         self.vol_icon_btn.setIcon(_volume_icon(16, muted=(value == 0)))
@@ -737,6 +819,8 @@ class PopupWindow(QWidget):
 
         # Player integrato
         self.player = PlayerWidget()
+        self.player.set_loop(self.config.loop)
+        self.player.loop_changed.connect(self._on_loop_changed)
         inner.addWidget(self.player)
 
         # Animazione
@@ -821,6 +905,10 @@ class PopupWindow(QWidget):
             self.url_edit.selectAll()
 
     # ----- azioni -----
+
+    def _on_loop_changed(self, on: bool) -> None:
+        self.config.loop = on
+        self.config.save()
 
     def choose_folder(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Cartella di destinazione", str(self.config.download_dir))
