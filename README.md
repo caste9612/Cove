@@ -26,6 +26,8 @@ login.
 - The installer includes everything Cove needs, Python and its libraries too, which is why it is larger than
   a small app usually is.
 - The interface is in Italian.
+- If you installed Cove 0.1.0 for all users, in `C:\Program Files\Cove`, uninstall it first: Cove can't
+  save its settings or downloads there.
 
 ## What it does
 

@@ -21,9 +21,10 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
 AppUpdatesURL={#AppURL}/releases
-; Per-user install (no admin)
+; Solo per l'utente corrente, senza amministratore: Cove scrive config.json,
+; cove.log e i download nella sua cartella, che in Program Files non sarebbe
+; scrivibile. Per questo niente PrivilegesRequiredOverridesAllowed.
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
@@ -55,6 +56,11 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "startupicon"; Description: "Avvia Cove all'accesso a Windows"; GroupDescription: "Avvio:"; Flags: unchecked
 
+[InstallDelete]
+; Negli aggiornamenti il runtime si sostituisce per intero: file di versioni
+; precedenti di PySide6 o yt-dlp rimasti accanto ai nuovi possono rompere l'app.
+Type: filesandordirs; Name: "{app}\runtime"
+
 [Files]
 Source: "dist\Cove\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -69,7 +75,10 @@ Filename: "{app}\{#AppExeName}"; Description: "Avvia {#AppName}"; Flags: nowait 
 
 [UninstallDelete]
 ; Lascia in piedi config.json e audio/ scaricati dall'utente.
-; Eliminiamo solo i file generati dall'app stessa (cache __pycache__ e le
-; versioni di yt-dlp scaricate da PyPI).
+; Eliminiamo solo i file generati dall'app stessa: le cache __pycache__ (anche
+; quelle che Python crea dentro runtime\), le versioni di yt-dlp scaricate da
+; PyPI e il log.
 Type: filesandordirs; Name: "{app}\__pycache__"
+Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\ytdlp"
+Type: files; Name: "{app}\cove.log"
