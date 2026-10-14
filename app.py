@@ -1583,9 +1583,25 @@ class InstanceGuard(QObject):
             sock.disconnectFromServer()
 
 
+# ============================ Identità di Windows ============================
+
+APP_ID = "Cove"  # AppUserModelID: lo stesso è sui collegamenti creati da cove.iss
+
+
+def set_app_id() -> None:
+    """Senza un AppUserModelID Windows attribuisce Cove a Python (il processo è
+    pythonw.exe). Con l'ID, e il collegamento del menu Start che ha lo stesso,
+    riquadro multimediale e notifiche mostrano "Cove" con la sua icona. Va
+    chiamata prima di mostrare qualsiasi finestra."""
+    shell32 = ctypes.WinDLL("shell32")
+    shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+    shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+
+
 # ============================ Main ============================
 
 def main() -> int:
+    set_app_id()
     QApplication.setQuitOnLastWindowClosed(False)
     app = QApplication(sys.argv)
     app.setApplicationName("Cove")
