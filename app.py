@@ -135,6 +135,14 @@ YT_URL_RE = re.compile(
     r"https?://(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/\S+",
     re.IGNORECASE,
 )
+# Solo link a un singolo video (watch?v=, youtu.be/, shorts/, live/, embed/):
+# playlist e canali scaricherebbero tutto. Un eventuale &list= lo ignora
+# --no-playlist.
+YT_VIDEO_RE = re.compile(
+    r"https?://(?:(?:www\.|m\.|music\.)?youtube\.com/(?:watch\?(?:[^\s#]*&)?v=|shorts/|live/|embed/)"
+    r"|youtu\.be/)[\w-]{11}\S*",
+    re.IGNORECASE,
+)
 
 
 @dataclass
@@ -1047,6 +1055,7 @@ class PopupWindow(QWidget):
             QLabel { color: #fff4e8; }
             QLabel#title { font-size: 14px; font-weight: 700; }
             QLabel#hint  { color: #c9a98c; font-size: 11px; }
+            QLabel#error { color: #fca5a5; font-size: 11px; }
             QLineEdit {
                 background: #2b2018; color: #fff4e8; border: 1px solid #6e4d34;
                 border-radius: 8px; padding: 8px 10px; font-size: 12px;
@@ -1102,6 +1111,7 @@ class PopupWindow(QWidget):
         self.url_edit = QLineEdit()
         self.url_edit.setPlaceholderText("Incolla qui un link YouTube…")
         self.url_edit.returnPressed.connect(self.start_download)
+        self.url_edit.textEdited.connect(self._clear_url_error)
         self.dl_btn = QPushButton("Scarica")
         self.dl_btn.setObjectName("primary")
         self.dl_btn.setCursor(Qt.PointingHandCursor)
@@ -1109,6 +1119,16 @@ class PopupWindow(QWidget):
         url_row.addWidget(self.url_edit, 1)
         url_row.addWidget(self.dl_btn)
         inner.addLayout(url_row)
+
+        self.url_error = QLabel()
+        self.url_error.setObjectName("error")
+        self.url_error.setWordWrap(True)
+        self.url_error.hide()
+        inner.addWidget(self.url_error)
+        self._url_error_timer = QTimer(self)
+        self._url_error_timer.setSingleShot(True)
+        self._url_error_timer.setInterval(4000)
+        self._url_error_timer.timeout.connect(self._clear_url_error)
 
         # Lista download (scroll)
         self.list_container = QWidget()
@@ -1227,10 +1247,21 @@ class PopupWindow(QWidget):
     # ----- clipboard prefill -----
 
     def prefill_from_clipboard(self) -> None:
-        text = (QGuiApplication.clipboard().text() or "").strip()
-        if YT_URL_RE.match(text):
-            self.url_edit.setText(text)
+        m = YT_VIDEO_RE.search(QGuiApplication.clipboard().text() or "")
+        if m:  # solo il link, non il testo intorno
+            self.url_edit.setText(m.group(0))
             self.url_edit.selectAll()
+
+    def _show_url_error(self, text: str) -> None:
+        self.url_edit.setStyleSheet("border: 1px solid #fca5a5;")
+        self.url_error.setText(text)
+        self.url_error.show()
+        self._url_error_timer.start()
+
+    def _clear_url_error(self) -> None:
+        self._url_error_timer.stop()
+        self.url_edit.setStyleSheet("")
+        self.url_error.hide()
 
     # ----- azioni -----
 
@@ -1249,11 +1280,15 @@ class PopupWindow(QWidget):
             self._resize_animated()
 
     def start_download(self) -> None:
-        url = self.url_edit.text().strip()
-        if not YT_URL_RE.match(url):
-            self.url_edit.setStyleSheet("border: 1px solid #fca5a5;")
-            QTimer.singleShot(800, lambda: self.url_edit.setStyleSheet(""))
+        text = self.url_edit.text().strip()
+        m = YT_VIDEO_RE.search(text)
+        if not m:
+            self._show_url_error(
+                "Playlist e canali non sono supportati: incolla il link di un singolo video."
+                if YT_URL_RE.search(text) else "Incolla il link di un video YouTube.")
             return
+        self._clear_url_error()
+        url = m.group(0)
         row_id = self._next_row_id
         self._next_row_id += 1
 
