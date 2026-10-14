@@ -6,6 +6,7 @@ veloce per gli utenti finali.
 """
 from __future__ import annotations
 
+import argparse
 import io
 import shutil
 import subprocess
@@ -33,11 +34,16 @@ RUNTIME_REQS = [
 
 # Pacchetti / cartelle da rimuovere dopo l'install per ridurre dimensione
 PRUNE_DIRS = [
-    "PyInstaller", "PyInstaller-*.dist-info", "pyinstaller_hooks_contrib",
-    "pyinstaller_hooks_contrib-*.dist-info",
+    # PyInstaller e le sue dipendenze, se finiscono nel runtime
+    "PyInstaller", "PyInstaller-*.dist-info", "_pyinstaller_hooks_contrib",
+    "pyinstaller_hooks_contrib-*.dist-info", "altgraph", "altgraph-*.dist-info",
+    "pefile.py", "peutils.py", "ordlookup", "pefile-*.dist-info",
+    "win32ctypes", "pywin32_ctypes-*.dist-info", "packaging", "packaging-*.dist-info",
     "PIL", "pillow-*.dist-info",
     "pip", "pip-*.dist-info",
     "setuptools", "setuptools-*.dist-info", "pkg_resources", "_distutils_hack",
+    # importa _distutils_hack: senza setuptools darebbe un errore a ogni avvio
+    "distutils-precedence.pth",
 ]
 
 PRUNE_QT_MODULES = [
@@ -56,13 +62,29 @@ PRUNE_QT_MODULES = [
     "QtRemoteObjects*", "QtScxml*", "QtSensors*", "QtSerial*",
     "QtSpatial*", "QtSql*", "QtStateMachine*", "QtTest*",
     "QtTextToSpeech*", "QtUiTools*", "QtVirtualKeyboard*", "QtWeb*", "Qt3D*",
+    # moduli rimasti che Cove non usa (nessuna DLL tenuta li importa)
+    "Qt6MultimediaQuick*", "Qt6MultimediaWidgets*", "QtMultimediaWidgets*",
+    "Qt6SvgWidgets*", "QtSvgWidgets*", "Qt6Xml*", "QtXml*", "QtAxContainer*",
+    "pyside6qml*",
 ]
+
+# File di sviluppo di PySide6 e shiboken6 (strumenti, header, cmake, stub,
+# traduzioni e risorse di moduli già tolti): a run-time non servono
+PRUNE_PYSIDE_DEV = [
+    "*.exe", "*.lib", "opengl32sw.dll", "translations", "resources", "qml",
+    "metatypes", "include", "typesystems", "glue", "scripts", "doc", "lib",
+    "QtAsyncio",
+]
+PRUNE_SHIBOKEN_DEV = ["*.lib", "include", "lib"]
 
 PRUNE_PLUGINS = [
     "webview", "virtualkeyboard", "sqldrivers", "sceneparsers",
     "renderplugins", "printsupport", "position", "playlistformats",
     "assetimporters", "3dinputdevices", "designer", "geometryloaders",
     "qmltooling", "geoservices",
+    "canbus", "qmllint", "renderers", "scxmldatamodel", "sensors",
+    "texttospeech", "generic", "platforminputcontexts",
+    "imageformats/qpdf.dll",
 ]
 
 
@@ -104,31 +126,41 @@ def install_packages() -> None:
     subprocess.run(args + RUNTIME_REQS, check=True)
 
 
+def _remove(p: Path) -> None:
+    if p.is_dir():
+        shutil.rmtree(p, ignore_errors=True)
+    else:
+        p.unlink(missing_ok=True)
+
+
 def prune() -> None:
     site_pkgs = RUNTIME / "Lib" / "site-packages"
     pyside = site_pkgs / "PySide6"
     for pat in PRUNE_DIRS:
         for p in site_pkgs.glob(pat):
-            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
-    if pyside.exists():
-        for pat in PRUNE_QT_MODULES:
-            for p in pyside.glob(pat):
-                if p.is_file():
-                    p.unlink(missing_ok=True)
-                else:
-                    shutil.rmtree(p, ignore_errors=True)
-        plugins_dir = pyside / "plugins"
-        for name in PRUNE_PLUGINS:
-            p = plugins_dir / name
-            if p.exists():
-                shutil.rmtree(p, ignore_errors=True)
+            _remove(p)
+    for pat in PRUNE_QT_MODULES + PRUNE_PYSIDE_DEV:
+        for p in pyside.glob(pat):
+            _remove(p)
+    for pat in PRUNE_SHIBOKEN_DEV:
+        for p in (site_pkgs / "shiboken6").glob(pat):
+            _remove(p)
+    for name in PRUNE_PLUGINS:
+        _remove(pyside / "plugins" / name)
+    for p in site_pkgs.rglob("*.pyi"):  # solo type hint per gli editor
+        p.unlink()
 
 
 def main() -> None:
-    zip_path = download_embed()
-    extract_embed(zip_path)
-    install_pip()
-    install_packages()
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--prune-only", action="store_true",
+                        help="applica solo la pulizia al runtime/ esistente")
+    args = parser.parse_args()
+    if not args.prune_only:
+        zip_path = download_embed()
+        extract_embed(zip_path)
+        install_pip()
+        install_packages()
     prune()
     sz = sum(p.stat().st_size for p in RUNTIME.rglob("*") if p.is_file())
     print(f"\nruntime/ pronto, totale {sz / (1024**2):.1f} MB")

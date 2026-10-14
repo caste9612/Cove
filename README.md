@@ -68,7 +68,7 @@ How it is put together:
 - `Cove.exe` is a small launcher (PyInstaller, without Qt) that starts `runtime\pythonw.exe app.py`. This
   avoids DLL clashes on PCs with Anaconda in the PATH, whose old `msvcp140`/`concrt140` collide with PySide6.
 - `runtime/` is the official embedded Python with PySide6, yt-dlp and the WinRT media packages, without the
-  Qt modules Cove doesn't use (about 305 MB instead of 700).
+  Qt modules and the development files Cove doesn't use (about 105 MB instead of 700).
 - `app.py` plays Opus and WebM through QtMultimedia's FFmpeg backend, so it doesn't depend on the codecs
   installed in Windows.
 - Each download runs yt-dlp in a separate process. Once a day Cove checks PyPI and installs a newer
