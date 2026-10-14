@@ -80,6 +80,7 @@ if getattr(sys, "frozen", False):
                         print(f"[boot] preload FAIL {p}: {e}", flush=True)
                     break
 
+import ctypes
 import hashlib
 import importlib.metadata
 import io
@@ -91,6 +92,7 @@ import threading
 import time
 import urllib.request
 import zipfile
+from ctypes import wintypes
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
@@ -102,6 +104,7 @@ from PySide6.QtGui import (
     QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
@@ -1179,6 +1182,14 @@ class PopupWindow(QWidget):
         else:
             self.show_animated()
 
+    def reveal(self) -> None:
+        """Mostra il pannello, o lo porta in primo piano se è già aperto."""
+        if self.isVisible() and not self._closing:
+            self.raise_()
+            self.activateWindow()
+        else:
+            self.show_animated()
+
     # ----- clipboard prefill -----
 
     def prefill_from_clipboard(self) -> None:
@@ -1457,6 +1468,51 @@ class MediaControls(QObject):
         self._smtc.is_enabled = False
 
 
+# ============================ Istanza singola ============================
+
+class InstanceGuard(QObject):
+    """Una sola Cove per sessione. Il mutex con nome dice se ce n'è già una
+    (lo controlla anche Setup: AppMutex in cove.iss); la pipe locale serve
+    alla seconda istanza per chiedere alla prima di aprire il pannello."""
+
+    MUTEX = "CoveAppMutex"
+    ERROR_ALREADY_EXISTS = 183
+
+    show_requested = Signal()
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self._pipe = f"Cove-{os.environ.get('USERNAME', 'user')}"
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+        kernel32.CreateMutexW.restype = wintypes.HANDLE
+        # handle mai chiuso: il mutex vive quanto il processo
+        self._mutex = kernel32.CreateMutexW(None, False, self.MUTEX)
+        self.is_primary = not (self._mutex and ctypes.get_last_error() == self.ERROR_ALREADY_EXISTS)
+        self._server: QLocalServer | None = None
+
+    def listen(self) -> None:
+        self._server = QLocalServer(self)
+        self._server.setSocketOptions(QLocalServer.UserAccessOption)
+        self._server.newConnection.connect(self._on_connection)
+        if not self._server.listen(self._pipe):
+            print(f"[istanza] pipe non disponibile: {self._server.errorString()}", file=sys.stderr)
+
+    def _on_connection(self) -> None:
+        while self._server.hasPendingConnections():
+            sock = self._server.nextPendingConnection()
+            sock.disconnected.connect(sock.deleteLater)
+        self.show_requested.emit()
+
+    def notify_primary(self) -> None:
+        sock = QLocalSocket()
+        sock.connectToServer(self._pipe)
+        if sock.waitForConnected(2000):
+            sock.write(b"show\n")
+            sock.waitForBytesWritten(1000)
+            sock.disconnectFromServer()
+
+
 # ============================ Main ============================
 
 def main() -> int:
@@ -1469,11 +1525,18 @@ def main() -> int:
         print("System tray non disponibile su questo sistema.", file=sys.stderr)
         return 1
 
+    guard = InstanceGuard(app)
+    if not guard.is_primary:
+        guard.notify_primary()  # la prima istanza apre il pannello
+        return 0
+    guard.listen()
+
     config = Config.load()
     icon = make_icon()
     app.setWindowIcon(icon)
 
     popup = PopupWindow(config)
+    guard.show_requested.connect(popup.reveal)
 
     tray = QSystemTrayIcon(icon)
     tray.setToolTip("Cove — click per aprire")
@@ -1481,7 +1544,7 @@ def main() -> int:
 
     menu = QMenu()
     act_open = QAction("Apri pannello", menu)
-    act_open.triggered.connect(popup.show_animated)
+    act_open.triggered.connect(popup.reveal)
     menu.addAction(act_open)
 
     act_folder = QAction("Apri cartella download", menu)

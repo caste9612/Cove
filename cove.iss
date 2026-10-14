@@ -41,6 +41,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 MinVersion=10.0
 CloseApplications=yes
 RestartApplications=no
+; Mutex creato da app.py (InstanceGuard): Setup e disinstallazione chiedono
+; di chiudere Cove se è in esecuzione
+AppMutex=CoveAppMutex
 WizardImageStretch=no
 ShowLanguageDialog=no
 
