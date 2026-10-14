@@ -54,11 +54,14 @@ def main() -> None:
     out_png = ROOT / "icon.png"
     ico_sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256]
     images = [render(s) for s in ico_sizes]
-    images[0].save(
+    # Pillow scarta le dimensioni più grandi dell'immagine su cui si chiama
+    # save(): si parte dalla 256 e le altre arrivano da append_images, ognuna
+    # disegnata alla sua dimensione (non ridotta dalla 256).
+    images[-1].save(
         out_ico,
         format="ICO",
         sizes=[(s, s) for s in ico_sizes],
-        append_images=images[1:],
+        append_images=images[:-1],
     )
     render(512).save(out_png, format="PNG")
     # Preview multi-res per controllo qualità (in build/, non versionata)

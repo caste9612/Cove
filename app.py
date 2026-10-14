@@ -53,10 +53,11 @@ from dataclasses import dataclass
 
 from PySide6.QtCore import (
     Qt, QEasingCurve, QObject, QPointF, QProcess, QProcessEnvironment,
-    QPropertyAnimation, QRect, QSize, QUrl, QTimer, QVariantAnimation, Signal, Slot,
+    QPropertyAnimation, QRect, QRectF, QSize, QUrl, QTimer, QVariantAnimation,
+    Signal, Slot,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap,
+    QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap,
     QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
@@ -160,112 +161,100 @@ def make_icon(fg: str = "#ff8a3d", bg: str = "#1a1410") -> QIcon:
     return icon
 
 
+def _icon(size: int, paint) -> QIcon:
+    """Icona disegnata da paint(painter, size) a 1x, 2x e 3x: Qt sceglie quella
+    adatta allo schermo, così resta nitida anche con lo zoom al 125–200%."""
+    icon = QIcon()
+    for scale in (1, 2, 3):
+        pix = QPixmap(size * scale, size * scale)
+        pix.setDevicePixelRatio(scale)  # il disegno resta in coordinate logiche
+        pix.fill(Qt.transparent)
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.Antialiasing)
+        paint(p, size)
+        p.end()
+        icon.addPixmap(pix)
+    return icon
+
+
+def _pen(fg: str, width: float, cap=Qt.SquareCap) -> QPen:
+    pen = QPen(QColor(fg))
+    pen.setWidthF(width)
+    pen.setCapStyle(cap)
+    return pen
+
+
 def _filled_play_icon(size: int = 18, fg: str = "#1a1410") -> QIcon:
-    pix = QPixmap(size, size); pix.fill(Qt.transparent)
-    p = QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor(fg)); p.setPen(Qt.NoPen)
-    p.drawPolygon(QPolygonF([
-        QPointF(size * 0.30, size * 0.22),
-        QPointF(size * 0.78, size * 0.50),
-        QPointF(size * 0.30, size * 0.78),
-    ]))
-    p.end()
-    return QIcon(pix)
+    def paint(p: QPainter, s: int) -> None:
+        p.setBrush(QColor(fg)); p.setPen(Qt.NoPen)
+        p.drawPolygon(QPolygonF([QPointF(s * 0.30, s * 0.22), QPointF(s * 0.78, s * 0.50),
+                                 QPointF(s * 0.30, s * 0.78)]))
+    return _icon(size, paint)
 
 
 def _filled_pause_icon(size: int = 18, fg: str = "#1a1410") -> QIcon:
-    pix = QPixmap(size, size); pix.fill(Qt.transparent)
-    p = QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
-    p.setBrush(QColor(fg)); p.setPen(Qt.NoPen)
-    bar_w = size * 0.18
-    gap = size * 0.12
-    h = size * 0.56
-    y = (size - h) / 2
-    cx = size / 2
-    p.drawRoundedRect(int(cx - gap / 2 - bar_w), int(y), int(bar_w), int(h), 2, 2)
-    p.drawRoundedRect(int(cx + gap / 2), int(y), int(bar_w), int(h), 2, 2)
-    p.end()
-    return QIcon(pix)
+    def paint(p: QPainter, s: int) -> None:
+        p.setBrush(QColor(fg)); p.setPen(Qt.NoPen)
+        bar_w, gap, h = s * 0.18, s * 0.12, s * 0.56
+        y, cx = (s - h) / 2, s / 2
+        p.drawRoundedRect(QRectF(cx - gap / 2 - bar_w, y, bar_w, h), 2, 2)
+        p.drawRoundedRect(QRectF(cx + gap / 2, y, bar_w, h), 2, 2)
+    return _icon(size, paint)
 
 
 def _volume_icon(size: int = 16, fg: str = "#ff8a3d", muted: bool = False) -> QIcon:
-    pix = QPixmap(size, size); pix.fill(Qt.transparent)
-    p = QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
-    pen = p.pen(); pen.setColor(QColor(fg)); pen.setWidthF(max(1.2, size / 12)); p.setPen(pen)
-    p.setBrush(QColor(fg))
-    # speaker body (triangolo + base)
-    poly = QPolygonF([
-        QPointF(size * 0.15, size * 0.40),
-        QPointF(size * 0.35, size * 0.40),
-        QPointF(size * 0.55, size * 0.22),
-        QPointF(size * 0.55, size * 0.78),
-        QPointF(size * 0.35, size * 0.60),
-        QPointF(size * 0.15, size * 0.60),
-    ])
-    p.drawPolygon(poly)
-    if not muted:
+    def paint(p: QPainter, s: int) -> None:
+        p.setPen(_pen(fg, max(1.2, s / 12)))
+        p.setBrush(QColor(fg))
+        # speaker body (triangolo + base)
+        p.drawPolygon(QPolygonF([
+            QPointF(s * 0.15, s * 0.40), QPointF(s * 0.35, s * 0.40), QPointF(s * 0.55, s * 0.22),
+            QPointF(s * 0.55, s * 0.78), QPointF(s * 0.35, s * 0.60), QPointF(s * 0.15, s * 0.60),
+        ]))
         p.setBrush(Qt.NoBrush)
-        pen2 = p.pen(); pen2.setWidthF(max(1.0, size / 14)); p.setPen(pen2)
-        p.drawArc(int(size * 0.55), int(size * 0.30), int(size * 0.25), int(size * 0.40), -60 * 16, 120 * 16)
-    else:
-        # X
-        pen2 = p.pen(); pen2.setWidthF(max(1.2, size / 12)); p.setPen(pen2)
-        p.drawLine(int(size * 0.65), int(size * 0.35), int(size * 0.85), int(size * 0.65))
-        p.drawLine(int(size * 0.85), int(size * 0.35), int(size * 0.65), int(size * 0.65))
-    p.end()
-    return QIcon(pix)
+        if not muted:
+            p.setPen(_pen(fg, max(1.0, s / 14)))
+            p.drawArc(QRectF(s * 0.55, s * 0.30, s * 0.25, s * 0.40), -60 * 16, 120 * 16)
+        else:  # X
+            p.drawLine(QPointF(s * 0.65, s * 0.35), QPointF(s * 0.85, s * 0.65))
+            p.drawLine(QPointF(s * 0.85, s * 0.35), QPointF(s * 0.65, s * 0.65))
+    return _icon(size, paint)
 
 
 def _repeat_icon(size: int = 16, fg: str = "#ff8a3d") -> QIcon:
-    pix = QPixmap(size, size); pix.fill(Qt.transparent)
-    p = QPainter(pix); p.setRenderHint(QPainter.Antialiasing)
-    pen = p.pen(); pen.setColor(QColor(fg)); pen.setWidthF(max(1.2, size / 11))
-    pen.setCapStyle(Qt.RoundCap); p.setPen(pen)
-    s = size / 16
-    # due frecce che chiudono un anello: in alto verso destra, in basso verso sinistra
-    path = QPainterPath()
-    path.moveTo(3 * s, 9 * s)
-    path.lineTo(3 * s, 7 * s)
-    path.quadTo(3 * s, 4.5 * s, 5.5 * s, 4.5 * s)
-    path.lineTo(11 * s, 4.5 * s)
-    path.moveTo(13 * s, 7 * s)
-    path.lineTo(13 * s, 9 * s)
-    path.quadTo(13 * s, 11.5 * s, 10.5 * s, 11.5 * s)
-    path.lineTo(5 * s, 11.5 * s)
-    p.drawPath(path)
-    p.setPen(Qt.NoPen); p.setBrush(QColor(fg))
-    p.drawPolygon(QPolygonF([QPointF(10.5 * s, 2.2 * s), QPointF(14 * s, 4.5 * s),
-                             QPointF(10.5 * s, 6.8 * s)]))
-    p.drawPolygon(QPolygonF([QPointF(5.5 * s, 9.2 * s), QPointF(2 * s, 11.5 * s),
-                             QPointF(5.5 * s, 13.8 * s)]))
-    p.end()
-    return QIcon(pix)
+    def paint(p: QPainter, size: int) -> None:
+        p.setPen(_pen(fg, max(1.2, size / 11), Qt.RoundCap))
+        s = size / 16
+        # due frecce che chiudono un anello: in alto verso destra, in basso verso sinistra
+        path = QPainterPath()
+        path.moveTo(3 * s, 9 * s)
+        path.lineTo(3 * s, 7 * s)
+        path.quadTo(3 * s, 4.5 * s, 5.5 * s, 4.5 * s)
+        path.lineTo(11 * s, 4.5 * s)
+        path.moveTo(13 * s, 7 * s)
+        path.lineTo(13 * s, 9 * s)
+        path.quadTo(13 * s, 11.5 * s, 10.5 * s, 11.5 * s)
+        path.lineTo(5 * s, 11.5 * s)
+        p.drawPath(path)
+        p.setPen(Qt.NoPen); p.setBrush(QColor(fg))
+        p.drawPolygon(QPolygonF([QPointF(10.5 * s, 2.2 * s), QPointF(14 * s, 4.5 * s),
+                                 QPointF(10.5 * s, 6.8 * s)]))
+        p.drawPolygon(QPolygonF([QPointF(5.5 * s, 9.2 * s), QPointF(2 * s, 11.5 * s),
+                                 QPointF(5.5 * s, 13.8 * s)]))
+    return _icon(size, paint)
 
 
 def make_folder_icon(size: int = 18, fg: str = "#ff8a3d") -> QIcon:
-    pix = QPixmap(size, size)
-    pix.fill(Qt.transparent)
-    p = QPainter(pix)
-    p.setRenderHint(QPainter.Antialiasing)
-    pen = p.pen()
-    pen.setColor(QColor(fg))
-    pen.setWidthF(max(1.2, size / 14))
-    p.setPen(pen)
-    p.setBrush(Qt.NoBrush)
-    # corpo cartella
-    body = QRect(int(size * 0.12), int(size * 0.30), int(size * 0.76), int(size * 0.52))
-    p.drawRoundedRect(body, 2, 2)
-    # linguetta
-    p.drawLine(int(size * 0.18), int(size * 0.30),
-               int(size * 0.40), int(size * 0.30))
-    p.drawLine(int(size * 0.18), int(size * 0.30),
-               int(size * 0.22), int(size * 0.20))
-    p.drawLine(int(size * 0.22), int(size * 0.20),
-               int(size * 0.44), int(size * 0.20))
-    p.drawLine(int(size * 0.44), int(size * 0.20),
-               int(size * 0.48), int(size * 0.30))
-    p.end()
-    return QIcon(pix)
+    def paint(p: QPainter, s: int) -> None:
+        p.setPen(_pen(fg, max(1.2, s / 14)))
+        p.setBrush(Qt.NoBrush)
+        # corpo cartella
+        p.drawRoundedRect(QRectF(s * 0.12, s * 0.30, s * 0.76, s * 0.52), 2, 2)
+        # linguetta
+        p.drawPolyline(QPolygonF([QPointF(s * 0.40, s * 0.30), QPointF(s * 0.18, s * 0.30),
+                                  QPointF(s * 0.22, s * 0.20), QPointF(s * 0.44, s * 0.20),
+                                  QPointF(s * 0.48, s * 0.30)]))
+    return _icon(size, paint)
 
 
 # ============================ yt-dlp ============================
