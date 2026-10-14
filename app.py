@@ -1594,7 +1594,9 @@ def main() -> int:
     tray.setContextMenu(menu)
 
     def on_activated(reason):
-        if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
+        # Solo il click singolo: un doppio click arriva come Trigger seguito da
+        # DoubleClick, e gestirli entrambi apriva e richiudeva il pannello.
+        if reason == QSystemTrayIcon.Trigger:
             popup.toggle()
     tray.activated.connect(on_activated)
 
