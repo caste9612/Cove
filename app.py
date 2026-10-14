@@ -1120,6 +1120,10 @@ class PopupWindow(QWidget):
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setWidget(self.list_container)
+        # setWidget accende autoFillBackground: senza questo la lista avrebbe i
+        # colori di sistema (grigio, o grigio chiaro col tema chiaro di Windows)
+        self.list_container.setAutoFillBackground(False)
+        self.scroll.viewport().setAutoFillBackground(False)
         self.scroll.setMinimumHeight(80)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inner.addWidget(self.scroll, 1)
