@@ -61,7 +61,7 @@ from PySide6.QtGui import (
     QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap,
     QPolygonF,
 )
-from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
+from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -752,6 +752,13 @@ class PlayerWidget(QFrame):
         self._user_seeking = False
         self._title_full = ""
 
+        # L'uscita segue il dispositivo predefinito di Windows: QAudioOutput
+        # resta su quello che c'era alla sua creazione, quindi cuffie o casse
+        # scelte con Cove aperto non sarebbero usate fino al riavvio.
+        # audioOutputsChanged arriva anche quando cambia il predefinito.
+        self._devices = QMediaDevices(self)
+        self._devices.audioOutputsChanged.connect(self._follow_default_output)
+
         # Dissolvenza in entrata a ogni avvio/ripresa: i preset sono loop senza
         # fade nel file, quindi senza questa partirebbero di colpo.
         self._fade = QVariantAnimation(self)
@@ -978,6 +985,12 @@ class PlayerWidget(QFrame):
     def _toggle_mute(self) -> None:
         self._audio.setMuted(not self._audio.isMuted())
         self.vol_icon_btn.setIcon(_volume_icon(16, muted=self._audio.isMuted()))
+
+    def _follow_default_output(self) -> None:
+        default = QMediaDevices.defaultAudioOutput()
+        if not default.isNull() and default != self._audio.device():
+            print(f"[audio] uscita: {default.description()}", file=sys.stderr)
+            self._audio.setDevice(default)
 
 
 # ============================ Popup principale ============================
