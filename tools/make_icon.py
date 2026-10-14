@@ -61,17 +61,19 @@ def main() -> None:
         append_images=images[1:],
     )
     render(512).save(out_png, format="PNG")
-    # Preview multi-res per controllo qualità
+    # Preview multi-res per controllo qualità (in build/, non versionata)
     preview = Image.new("RGBA", (520, 96), (40, 40, 44, 255))
     x = 6
     for sz in (16, 24, 32, 48, 64, 96, 128):
         ic = render(sz)
         preview.paste(ic, (x, (96 - sz) // 2), ic)
         x += sz + 8
-    preview.save(ROOT / "icon_preview.png")
+    out_preview = ROOT / "build" / "icon_preview.png"
+    out_preview.parent.mkdir(exist_ok=True)
+    preview.save(out_preview)
     print(f"Written: {out_ico}")
     print(f"Written: {out_png}")
-    print(f"Preview multi-res: {ROOT / 'icon_preview.png'}")
+    print(f"Preview multi-res: {out_preview}")
 
 
 if __name__ == "__main__":

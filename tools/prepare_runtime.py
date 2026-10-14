@@ -7,10 +7,8 @@ veloce per gli utenti finali.
 from __future__ import annotations
 
 import argparse
-import io
 import shutil
 import subprocess
-import sys
 import urllib.request
 import zipfile
 from pathlib import Path

@@ -14,21 +14,16 @@ from pathlib import Path
 # su Windows senza dipendere dai codec installati nel sistema.
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
 
-# ---- Logging a file fin dal boot (utile in build PyInstaller windowed,
-# dove stdout/stderr non sono visibili). Cattura anche eccezioni non gestite.
+# ---- Logging a file fin dal boot: pythonw non ha console, quindi stdout e
+# stderr andrebbero persi. Cattura anche le eccezioni non gestite.
 def _early_log_setup() -> None:
-    if getattr(sys, "frozen", False):
-        log_dir = Path(sys.executable).resolve().parent
-    else:
-        log_dir = Path(__file__).resolve().parent
-    log_path = log_dir / "cove.log"
+    log_path = Path(__file__).resolve().parent / "cove.log"
     try:
         log_file = open(log_path, "a", encoding="utf-8", buffering=1)
     except OSError:
         return
     import datetime
     log_file.write(f"\n=== {datetime.datetime.now().isoformat()} avvio Cove ===\n")
-    # Redirigi stdout/stderr al file (Python "frozen" non ha console)
     sys.stdout = log_file
     sys.stderr = log_file
     def _hook(et, ev, tb):
@@ -40,46 +35,6 @@ def _early_log_setup() -> None:
 
 _early_log_setup()
 
-# In bundle PyInstaller: evita che DLL di sistema (es. Anaconda nel PATH)
-# vengano caricate al posto di quelle del bundle. Pre-carichiamo esplicitamente
-# le MSVC redist DLL così, quando Qt6Core le richiede, Windows trova in memoria
-# la versione corretta invece di andare a cercarne una più vecchia nel PATH.
-if getattr(sys, "frozen", False):
-    import ctypes
-    _internal = Path(sys.executable).resolve().parent / "_internal"
-    if _internal.exists():
-        _dll_dirs = [_internal]
-        for sub in ("PySide6", "shiboken6"):
-            p = _internal / sub
-            if p.exists():
-                _dll_dirs.append(p)
-        for d in _dll_dirs:
-            try:
-                os.add_dll_directory(str(d))
-            except (OSError, AttributeError):
-                pass
-        os.environ["PATH"] = (
-            os.pathsep.join(str(d) for d in _dll_dirs)
-            + os.pathsep + os.environ.get("PATH", "")
-        )
-        # Pre-carica le DLL critiche per evitare collisioni con versioni più
-        # vecchie già caricate dal loader. L'ordine è importante.
-        _critical_dlls = [
-            "VCRUNTIME140.dll", "VCRUNTIME140_1.dll",
-            "MSVCP140.dll", "MSVCP140_1.dll", "MSVCP140_2.dll",
-            "CONCRT140.dll",
-        ]
-        for name in _critical_dlls:
-            for d in _dll_dirs:
-                p = d / name
-                if p.exists():
-                    try:
-                        ctypes.WinDLL(str(p))
-                        print(f"[boot] preload OK: {p}", flush=True)
-                    except OSError as e:
-                        print(f"[boot] preload FAIL {p}: {e}", flush=True)
-                    break
-
 import ctypes
 import hashlib
 import importlib.metadata
@@ -88,6 +43,7 @@ import json
 import operator
 import re
 import shutil
+import subprocess
 import threading
 import time
 import urllib.request
@@ -96,8 +52,8 @@ from ctypes import wintypes
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
-    Qt, QObject, QPoint, QPointF, QProcess, QProcessEnvironment, QPropertyAnimation,
-    QRect, QSize, QUrl, QTimer, QVariantAnimation, Signal, Slot,
+    Qt, QEasingCurve, QObject, QPointF, QProcess, QProcessEnvironment,
+    QPropertyAnimation, QRect, QSize, QUrl, QTimer, QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
     QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap,
@@ -114,16 +70,8 @@ from PySide6.QtWidgets import (
 
 # ============================ Config persistente ============================
 
-def _app_dir() -> Path:
-    """Cartella dell'app. Quando compilato con PyInstaller, getattr(sys,
-    'frozen', False) è True e dobbiamo usare la dir dell'eseguibile, non
-    della cartella temporanea di _MEIPASS."""
-    if getattr(sys, "frozen", False):
-        return Path(sys.executable).resolve().parent
-    return Path(__file__).resolve().parent
-
-
-APP_DIR = _app_dir()
+# Cartella dell'app: quella di app.py (Cove.exe avvia runtime\pythonw.exe app.py)
+APP_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = APP_DIR / "config.json"
 BUILTIN_DIR = APP_DIR / "audio"
 DEFAULT_DOWNLOAD_DIR = BUILTIN_DIR
@@ -1157,7 +1105,7 @@ class PopupWindow(QWidget):
         # Animazione
         self._anim = QPropertyAnimation(self, b"geometry")
         self._anim.setDuration(180)
-        self._anim.setEasingCurve(QEasingCurve_OutCubic())
+        self._anim.setEasingCurve(QEasingCurve(QEasingCurve.OutCubic))
         self._anim.finished.connect(self._on_anim_finished)
         self._closing = False
 
@@ -1174,9 +1122,8 @@ class PopupWindow(QWidget):
         screen = QGuiApplication.screenAt(self.cursor().pos()) or QGuiApplication.primaryScreen()
         avail = screen.availableGeometry()
         # Altezza: base 360 (header + url + player) + 56 per riga (max 6 visibili,
-        # le altre via scroll). Cap a 80% dell'altezza schermo.
-        n_rows = sum(1 for r in self._rows.values())
-        h = max(POPUP_H_MIN, 360 + 56 * min(n_rows, 6))
+        # le altre via scroll). Al massimo l'85% dell'altezza schermo.
+        h = max(POPUP_H_MIN, 360 + 56 * min(len(self._rows), 6))
         h = min(h, int(avail.height() * 0.85))
         x = avail.right() - POPUP_W - POPUP_MARGIN + 1
         y = avail.bottom() - h - POPUP_MARGIN + 1
@@ -1395,7 +1342,6 @@ class PopupWindow(QWidget):
         if not file_path:
             return
         # apre Esplora risorse selezionando il file
-        import subprocess
         subprocess.Popen(["explorer", "/select,", str(Path(file_path))])
 
     @Slot(str)
@@ -1485,24 +1431,11 @@ class PopupWindow(QWidget):
         for i, row in enumerate(ordered):
             self.list_layout.insertWidget(top + i, row)
 
-    # nascondi se clicco fuori
-    def focusOutEvent(self, event) -> None:
-        # disattivato: rende fastidioso il drag della finestra; chiudi via tray o ESC
-        super().focusOutEvent(event)
-
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key_Escape:
             self.hide_animated()
         else:
             super().keyPressEvent(event)
-
-
-# QEasingCurve helper (PySide6 expone l'enum su QEasingCurve.OutCubic)
-def QEasingCurve_OutCubic():
-    from PySide6.QtCore import QEasingCurve
-    c = QEasingCurve()
-    c.setType(QEasingCurve.OutCubic)
-    return c
 
 
 # ============================ Tasti multimediali ============================
@@ -1651,7 +1584,6 @@ def main() -> int:
 
     act_folder = QAction("Apri cartella download", menu)
     def open_dl_folder():
-        import subprocess
         config.download_dir.mkdir(parents=True, exist_ok=True)
         subprocess.Popen(["explorer", str(config.download_dir)])
     act_folder.triggered.connect(open_dl_folder)
