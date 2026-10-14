@@ -107,8 +107,8 @@ from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
-    QSystemTrayIcon, QVBoxLayout, QWidget,
+    QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
+    QSlider, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 
@@ -730,6 +730,10 @@ class DownloadRow(QFrame):
         self.status_lbl.setStyleSheet("color: #c9a98c; font-size: 11px;")
         self._show_dismiss()
 
+    def show_error(self, text: str) -> None:
+        self.status_lbl.setText(text)
+        self.status_lbl.setStyleSheet("color: #fca5a5; font-size: 11px;")
+
 
 # ============================ Player integrato ============================
 
@@ -901,6 +905,20 @@ class PlayerWidget(QFrame):
         dur = self._player.duration()
         if dur > 0:
             self._player.setPosition(max(0, min(self._player.position() + ms, dur)))
+
+    def release(self, file_path: str) -> None:
+        """Scarica il brano se è file_path: finché il player lo tiene aperto,
+        Windows non lo lascia eliminare."""
+        src = self._player.source()
+        if not src.isLocalFile() or Path(src.toLocalFile()).resolve() != Path(file_path).resolve():
+            return
+        self._player.stop()
+        self._player.setSource(QUrl())
+        self._title_full = ""
+        self._apply_elided_title()
+        self.track_lbl.setToolTip("")
+        self.play_btn.setEnabled(False)
+        self.track_changed.emit("")
 
     def set_loop(self, on: bool) -> None:
         """Imposta la ripetizione senza emettere loop_changed."""
@@ -1334,19 +1352,30 @@ class PopupWindow(QWidget):
     def _delete_file(self, file_path: str) -> None:
         if not file_path:
             return
-        try:
-            Path(file_path).unlink(missing_ok=True)
-        except OSError:
+        path = Path(file_path)
+        box = QMessageBox(QMessageBox.Warning, "Elimina file",
+                          f"Eliminare definitivamente «{path.name}»?", parent=self)
+        box.setWindowFlag(Qt.WindowStaysOnTopHint)  # come il pannello
+        delete_btn = box.addButton("Elimina", QMessageBox.DestructiveRole)
+        box.setDefaultButton(box.addButton("Annulla", QMessageBox.RejectRole))
+        box.exec()
+        if box.clickedButton() is not delete_btn:
             return
-        key = str(Path(file_path).resolve())
+        key = str(path.resolve())
+        rows = [(rid, row) for rid, row in self._rows.items()
+                if row.file_path and str(Path(row.file_path).resolve()) == key]
+        self.player.release(file_path)
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as e:
+            for _, row in rows:
+                row.show_error(f"Impossibile eliminare: {e.strerror or e}")
+            return
         self._library_paths.discard(key)
-        # rimuovi anche la riga
-        for rid, row in list(self._rows.items()):
-            if str(Path(row.file_path).resolve()) == key if row.file_path else False:
-                row.setParent(None)
-                row.deleteLater()
-                self._rows.pop(rid, None)
-                break
+        for rid, row in rows:  # rimuovi anche la riga
+            row.setParent(None)
+            row.deleteLater()
+            self._rows.pop(rid, None)
 
     def _refresh_library(self) -> None:
         """Scansiona la cartella di download e aggiunge righe per i file
@@ -1448,8 +1477,11 @@ class MediaControls(QObject):
 
     @Slot(str)
     def set_track(self, title: str) -> None:
-        # attivo solo dal primo brano: senza, Windows mostrerebbe una sessione vuota
-        self._smtc.is_enabled = True
+        # attivo solo con un brano caricato: senza, Windows mostrerebbe una
+        # sessione vuota
+        self._smtc.is_enabled = bool(title)
+        if not title:
+            return
         props = self._smtc.display_updater.music_properties
         props.title = title
         props.artist = "Cove"
