@@ -97,6 +97,9 @@ YT_VIDEO_RE = re.compile(
 class Config:
     download_dir: Path = DEFAULT_DOWNLOAD_DIR
     loop: bool = True
+    volume: int = 70        # 0–100
+    last_track: str = ""    # ricaricato in pausa all'avvio
+    welcomed: bool = False  # notifica "Cove attivo" già mostrata (solo al primo avvio)
 
     @classmethod
     def load(cls) -> "Config":
@@ -106,13 +109,17 @@ class Config:
                 return cls(
                     download_dir=Path(data.get("download_dir", str(DEFAULT_DOWNLOAD_DIR))),
                     loop=bool(data.get("loop", True)),
+                    volume=max(0, min(100, int(data.get("volume", 70)))),
+                    last_track=str(data.get("last_track", "")),
+                    welcomed=bool(data.get("welcomed", False)),
                 )
             except Exception:
                 pass
         return cls()
 
     def save(self) -> None:
-        data = {"download_dir": str(self.download_dir), "loop": self.loop}
+        data = {"download_dir": str(self.download_dir), "loop": self.loop,
+                "volume": self.volume, "last_track": self.last_track, "welcomed": self.welcomed}
         try:
             CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
         except OSError as e:
@@ -712,6 +719,7 @@ class PlayerWidget(QFrame):
     """Mini player audio integrato. Usa QMediaPlayer con backend FFmpeg."""
 
     loop_changed = Signal(bool)
+    volume_changed = Signal(int)                         # 0–100, dallo slider
     track_changed = Signal(str)                          # titolo del brano caricato
     state_changed = Signal(QMediaPlayer.PlaybackState)
 
@@ -834,16 +842,27 @@ class PlayerWidget(QFrame):
 
     # ---- API pubblica ----
 
-    def load_and_play(self, file_path: str) -> None:
+    def load(self, file_path: str) -> bool:
+        """Carica il brano senza farlo partire."""
         if not file_path or not Path(file_path).exists():
-            return
+            return False
         self._title_full = Path(file_path).name
         self._apply_elided_title()
         self.track_lbl.setToolTip(self._title_full)
         self._player.setSource(QUrl.fromLocalFile(str(Path(file_path).resolve())))
         self.play_btn.setEnabled(True)
         self.track_changed.emit(Path(file_path).stem)
-        self._play()
+        # anche se lo stato non cambia (già fermo): i controlli di Windows
+        # devono sapere che c'è un brano pronto
+        self.state_changed.emit(self._player.playbackState())
+        return True
+
+    def load_and_play(self, file_path: str) -> None:
+        if self.load(file_path):
+            self._play()
+
+    def set_volume(self, value: int) -> None:
+        self.vol_slider.setValue(value)
 
     def toggle_play(self) -> None:
         if self._player.playbackState() == QMediaPlayer.PlayingState:
@@ -964,6 +983,7 @@ class PlayerWidget(QFrame):
         self._audio.setVolume(value / 100.0)
         self._audio.setMuted(False)
         self.vol_icon_btn.setIcon(_volume_icon(16, muted=(value == 0)))
+        self.volume_changed.emit(value)
 
     def _toggle_mute(self) -> None:
         self._audio.setMuted(not self._audio.isMuted())
@@ -1100,7 +1120,15 @@ class PopupWindow(QWidget):
         self.player = PlayerWidget()
         self.player.set_loop(self.config.loop)
         self.player.loop_changed.connect(self._on_loop_changed)
+        self.player.set_volume(self.config.volume)
+        self.player.volume_changed.connect(self._on_volume_changed)
         inner.addWidget(self.player)
+
+        # Il volume si salva a slider fermo, non a ogni passo
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(1000)
+        self._save_timer.timeout.connect(self.config.save)
 
         # Animazione
         self._anim = QPropertyAnimation(self, b"geometry")
@@ -1216,6 +1244,15 @@ class PopupWindow(QWidget):
         self.config.loop = on
         self.config.save()
 
+    def _on_volume_changed(self, value: int) -> None:
+        self.config.volume = value
+        self._save_timer.start()
+
+    def restore_last_track(self) -> None:
+        """All'avvio ricarica l'ultimo brano in pausa: Play o il tasto
+        multimediale lo fanno ripartire."""
+        self.player.load(self.config.last_track)
+
     def choose_folder(self) -> None:
         d = QFileDialog.getExistingDirectory(self, "Cartella di destinazione", str(self.config.download_dir))
         if d:
@@ -1311,9 +1348,13 @@ class PopupWindow(QWidget):
         row.deleteLater()
 
     def shutdown(self) -> None:
-        """All'uscita: termina i download ancora in corso."""
+        """All'uscita: termina i download ancora in corso e salva il volume
+        se il salvataggio era in attesa."""
         for dl in list(self._downloads.values()):
             dl.shutdown()
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self.config.save()
 
     def _connect_row(self, row: DownloadRow) -> None:
         row.open_folder_requested.connect(self._open_folder)
@@ -1353,6 +1394,8 @@ class PopupWindow(QWidget):
             self._resize_animated()
             return
         self.player.load_and_play(file_path)
+        self.config.last_track = file_path
+        self.config.save()
 
     @Slot(str)
     def _delete_file(self, file_path: str) -> None:
@@ -1379,6 +1422,9 @@ class PopupWindow(QWidget):
             return
         for row in rows:  # rimuovi anche la riga
             self._remove_row(row)
+        if self.config.last_track and str(Path(self.config.last_track).resolve()) == key:
+            self.config.last_track = ""
+            self.config.save()
         self._resize_animated()
 
     def _library_files(self) -> list[Path]:
@@ -1636,14 +1682,19 @@ def main() -> int:
         player.track_changed.connect(controls.set_track)
         player.state_changed.connect(controls.set_state)
         app.aboutToQuit.connect(controls.close)
+    # dopo i controlli di Windows, così il brano ripreso arriva anche a loro
+    popup.restore_last_track()
 
     tray.show()
-    tray.showMessage(
-        "Cove attivo",
-        "Click sull'icona per aprire il pannello.",
-        QSystemTrayIcon.Information,
-        2500,
-    )
+    if not config.welcomed:  # solo al primo avvio, non a ogni accesso a Windows
+        tray.showMessage(
+            "Cove attivo",
+            "Click sull'icona per aprire il pannello.",
+            QSystemTrayIcon.Information,
+            2500,
+        )
+        config.welcomed = True
+        config.save()
 
     def excepthook(exctype, value, tb):
         traceback.print_exception(exctype, value, tb)
