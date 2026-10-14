@@ -66,5 +66,7 @@ Filename: "{app}\{#AppExeName}"; Description: "Avvia {#AppName}"; Flags: nowait 
 
 [UninstallDelete]
 ; Lascia in piedi config.json e audio/ scaricati dall'utente.
-; Eliminiamo solo i file generati dall'app stessa (cache __pycache__).
+; Eliminiamo solo i file generati dall'app stessa (cache __pycache__ e le
+; versioni di yt-dlp scaricate da PyPI).
 Type: filesandordirs; Name: "{app}\__pycache__"
+Type: filesandordirs; Name: "{app}\ytdlp"

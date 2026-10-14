@@ -80,13 +80,23 @@ if getattr(sys, "frozen", False):
                         print(f"[boot] preload FAIL {p}: {e}", flush=True)
                     break
 
+import hashlib
+import importlib.metadata
+import io
 import json
+import operator
 import re
+import shutil
+import threading
+import time
+import urllib.request
+import zipfile
 from dataclasses import dataclass
 
 from PySide6.QtCore import (
-    Qt, QAbstractNativeEventFilter, QObject, QPoint, QPointF, QPropertyAnimation,
-    QRect, QSize, QUrl, QThread, QTimer, QVariantAnimation, Signal, Slot,
+    Qt, QAbstractNativeEventFilter, QObject, QPoint, QPointF, QProcess,
+    QProcessEnvironment, QPropertyAnimation, QRect, QSize, QUrl, QTimer,
+    QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
     QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPixmap,
@@ -98,8 +108,6 @@ from PySide6.QtWidgets import (
     QMenu, QProgressBar, QPushButton, QScrollArea, QSizePolicy, QSlider,
     QSystemTrayIcon, QVBoxLayout, QWidget,
 )
-
-import yt_dlp
 
 
 # ============================ Config persistente ============================
@@ -291,62 +299,294 @@ def make_folder_icon(size: int = 18, fg: str = "#ff8a3d") -> QIcon:
     return QIcon(pix)
 
 
-# ============================ Worker yt-dlp ============================
+# ============================ yt-dlp ============================
 
-class DownloadSignals(QObject):
-    progress = Signal(int, float, str)   # row_id, percent, status_text
-    finished = Signal(int, str, bool, str)  # row_id, file_path, ok, error
+# yt-dlp gira in un processo figlio, uno per download: così usa sempre la
+# versione più recente disponibile, un download si annulla uccidendo il
+# processo e l'interfaccia non condivide thread con yt-dlp. Le versioni nuove
+# arrivano da PyPI in YTDLP_DIR, accanto all'app; finché non ce n'è una si usa
+# quella inclusa in runtime/.
+
+YTDLP_DIR = APP_DIR / "ytdlp"
+YTDLP_CHECK_EVERY = 24 * 3600   # secondi tra due controlli periodici su PyPI
+YTDLP_RETRY_AFTER = 3600        # dopo un download fallito basta un'ora dall'ultimo
+
+# Eseguito con "pythonw -c": il primo argomento è la cartella da mettere in
+# testa a sys.path (vuota = yt-dlp del runtime), il resto va a yt-dlp.
+_YTDLP_RUNNER = (
+    "import sys\n"
+    "lib = sys.argv.pop(1)\n"
+    "if lib:\n"
+    "    sys.path.insert(0, lib)\n"
+    "import yt_dlp\n"
+    "yt_dlp.main()\n"
+)
+_PROGRESS_TAG = "COVE-PROGRESS|"
+_FILE_TAG = "COVE-FILE|"
 
 
-class DownloadWorker(QThread):
-    """
-    Scarica un singolo URL. Format: bestaudio (Opus nativo se disponibile),
-    nessuna riconversione → qualità originale di YouTube, file piccolo.
-    """
+def _ver_tuple(v: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in re.findall(r"\d+", v))
 
-    def __init__(self, row_id: int, url: str, out_dir: Path, signals: DownloadSignals):
-        super().__init__()
+
+def _installed_ytdlp() -> tuple[str, Path] | None:
+    """Versione più recente scaricata in YTDLP_DIR (solo installazioni complete)."""
+    best = None
+    if YTDLP_DIR.is_dir():
+        for d in YTDLP_DIR.iterdir():
+            if (d / ".complete").exists() and (best is None or _ver_tuple(d.name) > _ver_tuple(best[0])):
+                best = (d.name, d)
+    return best
+
+
+def current_ytdlp() -> tuple[str, Path | None]:
+    """(versione, cartella) di yt-dlp da usare; cartella None = quello del runtime."""
+    try:
+        bundled = importlib.metadata.version("yt-dlp")
+    except importlib.metadata.PackageNotFoundError:
+        bundled = "0"
+    inst = _installed_ytdlp()
+    if inst and _ver_tuple(inst[0]) >= _ver_tuple(bundled):
+        return inst
+    return bundled, None
+
+
+def cleanup_ytdlp_dir() -> None:
+    """All'avvio, quando nessun download è in corso: tiene solo la versione in
+    uso e la cache, toglie le versioni vecchie e le installazioni interrotte."""
+    if not YTDLP_DIR.is_dir():
+        return
+    keep = current_ytdlp()[1]
+    for d in YTDLP_DIR.iterdir():
+        if d.is_dir() and d.name != "cache" and d != keep:
+            shutil.rmtree(d, ignore_errors=True)
+
+
+def _fetch(url: str) -> bytes:
+    req = urllib.request.Request(url, headers={"User-Agent": "Cove (+https://github.com/caste9612/Cove)"})
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.read()
+
+
+def _pypi(name: str, version: str = "") -> dict:
+    path = f"{name}/{version}" if version else name
+    return json.loads(_fetch(f"https://pypi.org/pypi/{path}/json"))
+
+
+def _wheel(meta: dict) -> tuple[str, str]:
+    """(url, sha256) della wheel pura di un rilascio PyPI."""
+    for f in meta["urls"]:
+        if f["filename"].endswith("-py3-none-any.whl"):
+            return f["url"], f["digests"]["sha256"]
+    raise ValueError(f"nessuna wheel py3-none-any per {meta['info']['name']}")
+
+
+def _python_ok(spec: str) -> bool:
+    """Valuta requires_python (vincoli >=, >, <=, <). Un vincolo diverso blocca
+    l'aggiornamento: meglio restare sulla versione che funziona."""
+    ops = {">=": operator.ge, ">": operator.gt, "<=": operator.le, "<": operator.lt}
+    for part in filter(None, (s.strip() for s in spec.split(","))):
+        m = re.fullmatch(r"(>=|>|<=|<)\s*([\d.]+)", part)
+        if not m:
+            return False
+        want = _ver_tuple(m.group(2))
+        if not ops[m.group(1)](sys.version_info[:len(want)], want):
+            return False
+    return True
+
+
+class YtDlpUpdater(QObject):
+    """Installa in YTDLP_DIR l'ultima yt-dlp di PyPI con la yt-dlp-ejs che
+    richiede (gli script per le sfide JavaScript di YouTube, usati se c'è
+    deno). La rete gira in un thread; la nuova versione vale dal download
+    successivo."""
+
+    updated = Signal(str, bool)   # versione, True se va notificata all'utente
+
+    def __init__(self, parent: QObject | None = None):
+        super().__init__(parent)
+        self._busy = False
+
+    def check(self, min_age: float = YTDLP_CHECK_EVERY, notify: bool = False) -> None:
+        """Interroga PyPI se l'ultimo controllo riuscito ha più di min_age secondi."""
+        try:
+            age = time.time() - (YTDLP_DIR / "last_check").stat().st_mtime
+        except OSError:
+            age = float("inf")
+        if self._busy or age < min_age:
+            return
+        self._busy = True
+        threading.Thread(target=self._run, args=(notify,), daemon=True).start()
+
+    def _run(self, notify: bool) -> None:
+        try:
+            version = self._install_latest()
+            if version:
+                print(f"[yt-dlp] installata la versione {version}", file=sys.stderr)
+                self.updated.emit(version, notify)
+        except Exception as e:  # rete assente, PyPI irraggiungibile, disco pieno…
+            print(f"[yt-dlp] aggiornamento non riuscito: {type(e).__name__}: {e}", file=sys.stderr)
+        finally:
+            self._busy = False
+
+    def _install_latest(self) -> str | None:
+        meta = _pypi("yt-dlp")
+        version = meta["info"]["version"]
+        YTDLP_DIR.mkdir(parents=True, exist_ok=True)
+        inst = _installed_ytdlp()
+        requires = meta["info"].get("requires_python") or ""
+        if inst and _ver_tuple(inst[0]) >= _ver_tuple(version):
+            version = None
+        elif not _python_ok(requires):
+            print(f"[yt-dlp] la {version} richiede Python {requires}: serve un Cove aggiornato",
+                  file=sys.stderr)
+            version = None
+        else:
+            wheels = [_wheel(meta)]
+            for req in meta["info"].get("requires_dist") or []:
+                m = re.match(r"yt-dlp-ejs\s*==\s*([\w.]+)", req)
+                if m:
+                    wheels.append(_wheel(_pypi("yt-dlp-ejs", m.group(1))))
+                    break
+            tmp = YTDLP_DIR / f"{version}.tmp"
+            shutil.rmtree(tmp, ignore_errors=True)
+            for url, sha256 in wheels:
+                data = _fetch(url)
+                if hashlib.sha256(data).hexdigest() != sha256:
+                    raise ValueError(f"hash SHA-256 non valido: {url}")
+                with zipfile.ZipFile(io.BytesIO(data)) as z:
+                    z.extractall(tmp)
+            (tmp / ".complete").touch()
+            final = YTDLP_DIR / version
+            shutil.rmtree(final, ignore_errors=True)
+            tmp.rename(final)
+        (YTDLP_DIR / "last_check").touch()
+        return version
+
+
+def _pythonw() -> str:
+    """pythonw accanto all'interprete corrente: nessuna finestra console."""
+    exe = Path(sys.executable)
+    w = exe.with_name("pythonw.exe")
+    return str(w if w.exists() else exe)
+
+
+def _num(s: str) -> float:
+    try:
+        return float(s)
+    except ValueError:  # yt-dlp scrive "NA" per i valori che non conosce
+        return 0.0
+
+
+def _progress_text(pct: float, speed: float, eta: float) -> str:
+    speed_txt = f"{speed / 1048576:.1f} MB/s" if speed >= 1048576 else f"{speed / 1024:.0f} KB/s"
+    m, s = divmod(int(eta), 60)
+    return f"{pct:5.1f}%  •  {speed_txt}  •  ETA {m}:{s:02d}"
+
+
+class Download(QObject):
+    """Un download in un processo yt-dlp. Format bestaudio: lo stream audio
+    nativo migliore (su YouTube Opus in webm), senza riconversione → qualità
+    originale, file piccolo."""
+
+    progress = Signal(int, float, str)       # row_id, percent, status_text
+    finished = Signal(int, str, bool, str)   # row_id, file_path, ok, error
+    cancelled = Signal(int)                  # row_id
+
+    def __init__(self, row_id: int, url: str, out_dir: Path, parent: QObject | None = None):
+        super().__init__(parent)
         self.row_id = row_id
         self.url = url
         self.out_dir = out_dir
-        self.signals = signals
-        self._last_emit = 0.0
+        self._file = ""    # percorso finale, stampato da yt-dlp dopo lo spostamento
+        self._part = ""    # file .part in scrittura, da togliere se si annulla
+        self._error = ""
+        self._cancelled = False
+        self._buf = {"out": "", "err": ""}
+        self._proc = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUTF8", "1")  # i titoli possono contenere qualsiasi carattere
+        self._proc.setProcessEnvironment(env)
+        self._proc.readyReadStandardOutput.connect(lambda: self._read("out"))
+        self._proc.readyReadStandardError.connect(lambda: self._read("err"))
+        self._proc.finished.connect(self._on_finished)
+        self._proc.errorOccurred.connect(self._on_error)
 
-    def _hook(self, d: dict) -> None:
-        status = d.get("status")
-        if status == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            done = d.get("downloaded_bytes") or 0
-            pct = (done / total * 100.0) if total else 0.0
-            speed = d.get("speed") or 0
-            eta = d.get("eta") or 0
-            speed_kb = speed / 1024 if speed else 0
-            txt = f"{pct:5.1f}%  •  {speed_kb:6.0f} KB/s  •  ETA {int(eta)}s"
-            self.signals.progress.emit(self.row_id, pct, txt)
-        elif status == "finished":
-            self.signals.progress.emit(self.row_id, 100.0, "Finalizzazione…")
+    def start(self) -> None:
+        version, lib = current_ytdlp()
+        fields = ("downloaded_bytes", "total_bytes", "total_bytes_estimate", "speed", "eta",
+                  "tmpfilename")
+        progress = "|".join(f"%(progress.{f})s" for f in fields)
+        args = [
+            "-c", _YTDLP_RUNNER, str(lib or ""),
+            "--format", "bestaudio/best",
+            "--output", str(self.out_dir / "%(title)s.%(ext)s"),
+            "--no-playlist", "--windows-filenames",
+            "--no-mtime",  # data del file = data del download, non del video
+            "--cache-dir", str(YTDLP_DIR / "cache"),
+            "--color", "never", "--newline", "--progress",
+            "--progress-template", f"download:{_PROGRESS_TAG}{progress}",
+            "--print", f"after_move:{_FILE_TAG}%(filepath)s",
+            "--", self.url,
+        ]
+        print(f"[yt-dlp {version}] {self.url}", file=sys.stderr)
+        self._proc.start(_pythonw(), args)
 
-    def run(self) -> None:
-        self.out_dir.mkdir(parents=True, exist_ok=True)
-        # bestaudio scarica direttamente lo stream audio nativo migliore.
-        # YouTube serve Opus ~160 kbps in webm: zero riconversione, massima qualità.
-        opts = {
-            "format": "bestaudio/best",
-            "outtmpl": str(self.out_dir / "%(title)s.%(ext)s"),
-            "progress_hooks": [self._hook],
-            "noplaylist": True,
-            "quiet": True,
-            "no_warnings": True,
-            "restrictfilenames": False,
-            "windowsfilenames": True,
-        }
-        try:
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                info = ydl.extract_info(self.url, download=True)
-                filename = ydl.prepare_filename(info)
-            self.signals.finished.emit(self.row_id, filename, True, "")
-        except Exception as e:
-            self.signals.finished.emit(self.row_id, "", False, f"{type(e).__name__}: {e}")
+    def cancel(self) -> None:
+        self._cancelled = True
+        self._proc.kill()
+
+    def shutdown(self) -> None:
+        """All'uscita dell'app: nessun processo orfano."""
+        if self._proc.state() != QProcess.NotRunning:
+            self.cancel()
+            self._proc.waitForFinished(3000)
+
+    def _read(self, channel: str, final: bool = False) -> None:
+        data = (self._proc.readAllStandardOutput() if channel == "out"
+                else self._proc.readAllStandardError())
+        text = self._buf[channel] + bytes(data).decode("utf-8", "replace")
+        if final:
+            text += "\n"
+        *lines, self._buf[channel] = text.split("\n")
+        progress = None
+        for line in lines:
+            line = line.rstrip("\r")
+            if line.startswith(_PROGRESS_TAG):
+                progress = line[len(_PROGRESS_TAG):]  # conta solo l'ultimo del blocco
+            elif line.startswith(_FILE_TAG):
+                self._file = line[len(_FILE_TAG):]
+            elif line:
+                print(f"[yt-dlp] {line}", file=sys.stderr)
+                if line.startswith("ERROR:"):
+                    self._error = line[len("ERROR:"):].strip()
+        if progress is not None:
+            done, total, estimate, speed, eta, part = (progress.split("|") + [""] * 6)[:6]
+            size = _num(total) or _num(estimate)
+            pct = _num(done) / size * 100 if size else 0.0
+            if part not in ("", "NA"):
+                self._part = part
+            self.progress.emit(self.row_id, pct, _progress_text(pct, _num(speed), _num(eta)))
+
+    def _on_finished(self, code: int, _status) -> None:
+        self._read("out", final=True)
+        self._read("err", final=True)
+        if self._cancelled:
+            if self._part:
+                try:
+                    Path(self._part).unlink(missing_ok=True)
+                except OSError:
+                    pass
+            self.cancelled.emit(self.row_id)
+        elif code == 0 and self._file and Path(self._file).exists():
+            self.finished.emit(self.row_id, self._file, True, "")
+        else:
+            self.finished.emit(self.row_id, "", False,
+                               self._error or f"yt-dlp è terminato con codice {code}")
+
+    def _on_error(self, err) -> None:
+        if err == QProcess.FailedToStart:  # negli altri casi arriva anche finished
+            self.finished.emit(self.row_id, "", False, "impossibile avviare yt-dlp")
 
 
 # ============================ UI: riga singolo download ============================
@@ -355,6 +595,8 @@ class DownloadRow(QFrame):
     open_folder_requested = Signal(str)
     play_requested = Signal(str)
     delete_requested = Signal(str)
+    cancel_requested = Signal(int)
+    dismiss_requested = Signal(int)
 
     def __init__(self, row_id: int, url: str = "", existing_file: str = "",
                  parent: QWidget | None = None):
@@ -395,21 +637,26 @@ class DownloadRow(QFrame):
         bottom.setSpacing(6)
         self.status_lbl = QLabel("Pronto" if self.is_library else "In coda…")
         self.status_lbl.setObjectName("status")
+        self.status_lbl.setWordWrap(True)  # gli errori di yt-dlp possono essere lunghi
+        self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         if self.is_library:
             self.status_lbl.setStyleSheet("color: #c9a98c; font-size: 11px;")
         bottom.addWidget(self.status_lbl, 1)
 
         self.open_btn = QPushButton("Cartella")
         self.play_btn = QPushButton("Riproduci")
+        self.cancel_btn = QPushButton("Annulla")
         self.del_btn = QPushButton("✕")
         self.del_btn.setToolTip("Elimina file")
         self.open_btn.clicked.connect(lambda: self.open_folder_requested.emit(self.file_path))
         self.play_btn.clicked.connect(lambda: self.play_requested.emit(self.file_path))
-        self.del_btn.clicked.connect(lambda: self.delete_requested.emit(self.file_path))
+        self.cancel_btn.clicked.connect(lambda: self.cancel_requested.emit(self.row_id))
+        self.del_btn.clicked.connect(self._on_del_clicked)
         if self.is_library:
             self.open_btn.show()
             self.play_btn.show()
             self.del_btn.show()
+            self.cancel_btn.hide()
             self.progress.hide()
         else:
             self.open_btn.hide()
@@ -417,6 +664,7 @@ class DownloadRow(QFrame):
             self.del_btn.hide()
         bottom.addWidget(self.open_btn)
         bottom.addWidget(self.play_btn)
+        bottom.addWidget(self.cancel_btn)
         bottom.addWidget(self.del_btn)
 
         lay.addWidget(self.title_lbl)
@@ -437,6 +685,18 @@ class DownloadRow(QFrame):
         super().resizeEvent(event)
         self._apply_elided_title()
 
+    def _on_del_clicked(self) -> None:
+        if self.is_library:
+            self.delete_requested.emit(self.file_path)
+        else:  # download fallito o annullato: toglie solo la riga
+            self.dismiss_requested.emit(self.row_id)
+
+    def _show_dismiss(self) -> None:
+        self.progress.hide()
+        self.cancel_btn.hide()
+        self.del_btn.setToolTip("Rimuovi dalla lista")
+        self.del_btn.show()
+
     @Slot(float, str)
     def on_progress(self, pct: float, status: str) -> None:
         self.progress.setValue(int(pct))
@@ -451,6 +711,7 @@ class DownloadRow(QFrame):
             self._apply_elided_title()
             self.progress.setValue(100)
             self.progress.hide()
+            self.cancel_btn.hide()
             self.status_lbl.setText("Pronto")
             self.status_lbl.setStyleSheet("color: #6ee7b7; font-size: 11px;")
             self.is_library = True
@@ -460,6 +721,12 @@ class DownloadRow(QFrame):
         else:
             self.status_lbl.setText(f"Errore: {error}")
             self.status_lbl.setStyleSheet("color: #fca5a5; font-size: 11px;")
+            self._show_dismiss()
+
+    def on_cancelled(self) -> None:
+        self.status_lbl.setText("Annullato")
+        self.status_lbl.setStyleSheet("color: #c9a98c; font-size: 11px;")
+        self._show_dismiss()
 
 
 # ============================ Player integrato ============================
@@ -715,6 +982,7 @@ POPUP_MARGIN = 12
 
 class PopupWindow(QWidget):
     closed = Signal()
+    download_failed = Signal()
 
     AUDIO_EXTS = {".webm", ".opus", ".m4a", ".mp3", ".aac", ".ogg", ".oga", ".wav", ".flac"}
 
@@ -722,7 +990,7 @@ class PopupWindow(QWidget):
         super().__init__()
         self.config = config
         self._next_row_id = 0
-        self._workers: dict[int, DownloadWorker] = {}
+        self._downloads: dict[int, Download] = {}
         self._rows: dict[int, DownloadRow] = {}
         self._library_paths: set[str] = set()  # file_path → riga già presente
 
@@ -930,18 +1198,19 @@ class PopupWindow(QWidget):
         row = DownloadRow(row_id, url=url)
         self._rows[row_id] = row
         self.list_layout.insertWidget(0, row)
+        self._connect_row(row)
 
-        signals = DownloadSignals()
-        signals.progress.connect(self._on_progress)
-        signals.finished.connect(self._on_finished)
-        row.open_folder_requested.connect(self._open_folder)
-        row.play_requested.connect(self._play_file)
-        row.delete_requested.connect(self._delete_file)
-
-        worker = DownloadWorker(row_id, url, self.config.download_dir, signals)
-        worker._signals_holder = signals  # noqa: keep ref alive
-        worker.start()
-        self._workers[row_id] = worker
+        try:
+            self.config.download_dir.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            row.on_finished("", False, f"cartella non disponibile ({e.strerror or e})")
+        else:
+            dl = Download(row_id, url, self.config.download_dir, self)
+            dl.progress.connect(self._on_progress)
+            dl.finished.connect(self._on_finished)
+            dl.cancelled.connect(self._on_cancelled)
+            self._downloads[row_id] = dl
+            dl.start()
 
         self.url_edit.clear()
         # ridimensiona popup
@@ -962,14 +1231,49 @@ class PopupWindow(QWidget):
         row = self._rows.get(row_id)
         if row:
             row.on_finished(file_path, ok, error)
-        # cleanup thread
-        w = self._workers.pop(row_id, None)
-        if w:
-            w.quit()
+        dl = self._downloads.pop(row_id, None)
+        if dl:
+            dl.deleteLater()
         if ok and file_path:
             self._library_paths.add(str(Path(file_path).resolve()))
+        else:
+            self.download_failed.emit()
         # segnale all'app principale per la notifica di sistema
         self._notify(file_path if ok else "", ok, error)
+
+    @Slot(int)
+    def _on_cancelled(self, row_id: int) -> None:
+        row = self._rows.get(row_id)
+        if row:
+            row.on_cancelled()
+        dl = self._downloads.pop(row_id, None)
+        if dl:
+            dl.deleteLater()
+
+    @Slot(int)
+    def _cancel_download(self, row_id: int) -> None:
+        dl = self._downloads.get(row_id)
+        if dl:
+            dl.cancel()
+
+    @Slot(int)
+    def _dismiss_row(self, row_id: int) -> None:
+        row = self._rows.pop(row_id, None)
+        if row:
+            row.setParent(None)
+            row.deleteLater()
+
+    def shutdown(self) -> None:
+        """All'uscita: termina i download ancora in corso."""
+        for dl in list(self._downloads.values()):
+            dl.shutdown()
+
+    def _connect_row(self, row: DownloadRow) -> None:
+        row.open_folder_requested.connect(self._open_folder)
+        row.play_requested.connect(self._play_file)
+        row.delete_requested.connect(self._delete_file)
+        row.cancel_requested.connect(self._cancel_download)
+        row.dismiss_requested.connect(self._dismiss_row)
 
     def _notify(self, file_path: str, ok: bool, error: str) -> None:
         app = QApplication.instance()
@@ -1039,9 +1343,7 @@ class PopupWindow(QWidget):
             row_id = self._next_row_id
             self._next_row_id += 1
             row = DownloadRow(row_id, existing_file=str(p))
-            row.open_folder_requested.connect(self._open_folder)
-            row.play_requested.connect(self._play_file)
-            row.delete_requested.connect(self._delete_file)
+            self._connect_row(row)
             self._rows[row_id] = row
             # inserisci prima dello stretch finale ma dopo i download attivi
             insert_at = self._first_library_index()
@@ -1183,6 +1485,24 @@ def main() -> int:
         if reason in (QSystemTrayIcon.Trigger, QSystemTrayIcon.DoubleClick):
             popup.toggle()
     tray.activated.connect(on_activated)
+
+    # yt-dlp aggiornato da PyPI: all'avvio, ogni 6 ore (il controllo vero parte
+    # solo se l'ultimo ha più di un giorno) e subito dopo un download fallito.
+    cleanup_ytdlp_dir()
+    updater = YtDlpUpdater(app)
+
+    def on_ytdlp_updated(version: str, notify: bool) -> None:
+        if notify:
+            tray.showMessage("yt-dlp aggiornato",
+                             f"Installata la versione {version}: riprova il download.",
+                             QSystemTrayIcon.Information, 5000)
+    updater.updated.connect(on_ytdlp_updated)
+    popup.download_failed.connect(lambda: updater.check(YTDLP_RETRY_AFTER, notify=True))
+    updater.check()
+    update_timer = QTimer(app)
+    update_timer.timeout.connect(updater.check)
+    update_timer.start(6 * 3600 * 1000)
+    app.aboutToQuit.connect(popup.shutdown)
 
     # Hotkey multimediali globali (Play/Pause delle cuffie, tastiere multimediali)
     player = popup.player

@@ -14,6 +14,9 @@ __pycache__/
 # Config locale (creato a run-time dall'app)
 config.json
 
+# yt-dlp aggiornato da PyPI a run-time (+ cache di yt-dlp)
+ytdlp/
+
 # Log
 *.log
 

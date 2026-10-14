@@ -37,6 +37,8 @@ login.
 - **Media keys**: the play and pause keys of keyboards and headphones control Cove from anywhere.
 - **Library**: every downloaded file stays available in the panel. Everything lives in the installation
   folder, nothing in `Music` or `AppData`.
+- **Keeps working**: yt-dlp, the downloader, updates itself from PyPI, so a change on YouTube's side
+  doesn't need a new Cove release.
 - **Built-in sounds**: two kinds of white noise, a drone and rain, generated with FFmpeg.
 
 ## Build from source
@@ -65,6 +67,9 @@ How it is put together:
   (about 305 MB instead of 700).
 - `app.py` plays Opus and WebM through QtMultimedia's FFmpeg backend, so it doesn't depend on the codecs
   installed in Windows.
+- Each download runs yt-dlp in a separate process. Once a day Cove checks PyPI and installs a newer
+  yt-dlp, with `yt-dlp-ejs`, in `ytdlp\` next to the app; the next download uses it. If
+  [Deno](https://deno.com) is installed, yt-dlp uses it for YouTube's JavaScript challenges.
 - The media keys go through `RegisterHotKey` and a `QAbstractNativeEventFilter` on `WM_HOTKEY`.
 
 ```
