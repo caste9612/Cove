@@ -47,12 +47,12 @@ login.
 
 ## Build from source
 
-You need Windows 10 or 11, the official Python 3.11 (not Anaconda, see `tools/prepare_runtime.py`),
+You need Windows 10 or 11, the official Python 3.11 or newer (not Anaconda, see below),
 [Inno Setup 6](https://jrsoftware.org/isdl.php) for the installer and FFmpeg to regenerate the built-in
-sounds.
+sounds. The embedded runtime that Cove ships with is Python 3.14.
 
 ```powershell
-py -3.11 -m venv .venv
+py -3.14 -m venv .venv
 .\.venv\Scripts\activate
 pip install -r requirements.txt
 python app.py                        # run from source
@@ -82,7 +82,7 @@ Cove/
 ├── app.py            # the app (PySide6)
 ├── launcher.py       # the wrapper compiled into Cove.exe
 ├── audio/            # the built-in sounds
-├── runtime/          # embedded Python + PySide6 + yt-dlp (versioned)
+├── runtime/          # embedded Python 3.14 + PySide6 + yt-dlp + winrt (versioned)
 ├── tools/            # build, runtime, presets and icon scripts
 ├── cove.iss          # Inno Setup script
 └── VERSION

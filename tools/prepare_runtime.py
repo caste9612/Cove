@@ -18,8 +18,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 RUNTIME = ROOT / "runtime"
 
-# Python 3.11.9 embeddable (stabile, supportato da PySide6)
-PY_VER = "3.11.9"
+# Python embeddable ufficiale. La 3.14 riceve correzioni fino a ottobre 2027;
+# PySide6 6.10 e winrt 3.2 la supportano.
+PY_VER = "3.14.8"
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-amd64.zip"
 
 # Pacchetti runtime
@@ -104,9 +105,9 @@ def extract_embed(zip_path: Path) -> None:
     RUNTIME.mkdir()
     with zipfile.ZipFile(zip_path) as z:
         z.extractall(RUNTIME)
-    # Abilita site-packages
-    pth = RUNTIME / "python311._pth"
-    pth.write_text("python311.zip\n.\nLib\\site-packages\n\nimport site\n", encoding="ascii")
+    # Abilita site-packages (il file ._pth si chiama come la versione, es. python314._pth)
+    pth = next(RUNTIME.glob("python3*._pth"))
+    pth.write_text(f"{pth.stem}.zip\n.\nLib\\site-packages\n\nimport site\n", encoding="ascii")
 
 
 def install_pip() -> None:
@@ -121,8 +122,9 @@ def install_pip() -> None:
 def install_packages() -> None:
     site_pkgs = RUNTIME / "Lib" / "site-packages"
     site_pkgs.mkdir(parents=True, exist_ok=True)
+    # --no-compile: niente __pycache__, che git ignora ma build.py copierebbe
     args = [str(RUNTIME / "python.exe"), "-m", "pip", "install",
-            "--no-warn-script-location", "--no-cache-dir"]
+            "--no-warn-script-location", "--no-cache-dir", "--no-compile"]
     subprocess.run(args + RUNTIME_REQS, check=True)
 
 
@@ -134,6 +136,11 @@ def _remove(p: Path) -> None:
 
 
 def prune() -> None:
+    # lanciatori .exe dei comandi installati da pip, man page e completamenti
+    for name in ("Scripts", "share"):
+        _remove(RUNTIME / name)
+    for p in list(RUNTIME.rglob("__pycache__")):  # anche quelle dentro le wheel
+        _remove(p)
     site_pkgs = RUNTIME / "Lib" / "site-packages"
     pyside = site_pkgs / "PySide6"
     for pat in PRUNE_DIRS:
