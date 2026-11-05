@@ -106,7 +106,7 @@ from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
     QMenu, QMessageBox, QProgressBar, QPushButton, QScrollArea, QSizePolicy,
-    QSlider, QSystemTrayIcon, QVBoxLayout, QWidget,
+    QSlider, QStyle, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
 
@@ -675,6 +675,63 @@ _SLIDER_QSS = """
     QSlider::handle:horizontal:hover { background: #ffffff; }
 """
 
+# Barra di avanzamento di un suono del mix: più sottile e più chiara del volume
+_SEEK_QSS = """
+    QSlider#seek::groove:horizontal { height: 3px; background: #1a1410; border-radius: 1px; }
+    QSlider#seek::sub-page:horizontal { background: #c9a98c; border-radius: 1px; }
+    QSlider#seek::add-page:horizontal { background: #1a1410; border-radius: 1px; }
+    QSlider#seek::handle:horizontal {
+        background: #fff4e8; width: 8px; height: 8px; margin: -3px 0; border-radius: 4px;
+    }
+"""
+
+
+class JumpSlider(QSlider):
+    """Slider orizzontale che va dove lo clicchi (QSlider avanza a passi)."""
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(Qt.Horizontal, parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.LeftButton and self.maximum() > self.minimum():
+            handle = self.style().pixelMetric(QStyle.PM_SliderLength, None, self)
+            x = int(event.position().x()) - handle // 2
+            value = QStyle.sliderValueFromPosition(
+                self.minimum(), self.maximum(), x, max(1, self.width() - handle))
+            self.setValue(value)
+            self.sliderMoved.emit(value)
+        super().mousePressEvent(event)
+
+
+def _fmt_time(ms: int) -> str:
+    s = max(0, ms) // 1000
+    h, m, s = s // 3600, s // 60 % 60, s % 60
+    return f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+
+
+def _volume_box(size: int = 14) -> tuple[QWidget, QSlider, QLabel]:
+    """Icona altoparlante + slider del volume + percentuale."""
+    box = QWidget()
+    lay = QHBoxLayout(box)
+    lay.setContentsMargins(0, 0, 0, 0)
+    lay.setSpacing(6)
+    icon = QLabel()
+    icon.setPixmap(_volume_icon(size, "#c9a98c").pixmap(size, size))
+    icon.setToolTip("Volume di questo suono")
+    slider = JumpSlider()
+    slider.setRange(0, 100)
+    pct = QLabel()
+    pct.setObjectName("pct")
+    pct.setStyleSheet("color: #c9a98c; font-size: 10px;")
+    pct.setFixedWidth(30)
+    pct.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    lay.addWidget(icon)
+    lay.addWidget(slider, 1)
+    lay.addWidget(pct)
+    return box, slider, pct
+
+
 # Aspetto del pulsante play di una riga: fuori dal mix, nel mix in pausa, in riproduzione
 _TOGGLE_QSS = {
     "off": "background: transparent; border: 1px solid #6e4d34;",
@@ -762,17 +819,16 @@ class DownloadRow(QFrame):
         self.toggle_btn = QPushButton()
         self.toggle_btn.setIconSize(QSize(12, 12))
         self.toggle_btn.setCursor(Qt.PointingHandCursor)
-        self.vol_slider = QSlider(Qt.Horizontal)
-        self.vol_slider.setRange(0, 100)
+        self.vol_box, self.vol_slider, self.vol_pct = _volume_box()
         self.vol_slider.setValue(TRACK_VOLUME_DEFAULT)
-        self.vol_slider.setToolTip(f"Volume: {TRACK_VOLUME_DEFAULT}%")
+        self._show_volume(TRACK_VOLUME_DEFAULT)
         self.status_lbl = QLabel("In coda…")
         self.status_lbl.setObjectName("status")
         self.status_lbl.setWordWrap(True)  # gli errori di yt-dlp possono essere lunghi
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.cancel_btn = QPushButton("Annulla")
         bottom.addWidget(self.toggle_btn)
-        bottom.addWidget(self.vol_slider, 1)
+        bottom.addWidget(self.vol_box, 1)
         bottom.addWidget(self.status_lbl, 1)
         bottom.addWidget(self.cancel_btn)
 
@@ -790,7 +846,7 @@ class DownloadRow(QFrame):
         if self.is_library:
             self._show_library()
         else:
-            for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_slider):
+            for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_box):
                 w.hide()
 
     @staticmethod
@@ -801,7 +857,7 @@ class DownloadRow(QFrame):
     def _show_library(self) -> None:
         for w in (self.progress, self.cancel_btn, self.status_lbl):
             w.hide()
-        for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_slider):
+        for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_box):
             w.show()
         self.del_btn.setToolTip("Elimina file")
 
@@ -820,8 +876,12 @@ class DownloadRow(QFrame):
         else:  # download fallito o annullato: toglie solo la riga
             self.dismiss_requested.emit(self.row_id)
 
+    def _show_volume(self, value: int) -> None:
+        self.vol_slider.setToolTip(f"Volume di questo suono: {value}%")
+        self.vol_pct.setText(f"{value}%")
+
     def _on_volume(self, value: int) -> None:
-        self.vol_slider.setToolTip(f"Volume: {value}%")
+        self._show_volume(value)
         self.volume_requested.emit(self.file_path, value)
 
     def _show_dismiss(self) -> None:
@@ -849,13 +909,13 @@ class DownloadRow(QFrame):
         self.title_lbl.setStyleSheet(f"font-weight: {weight}; font-size: 12px; color: {color};")
         if state != "off" and self.is_library:  # una nuova prova toglie l'errore
             self.status_lbl.hide()
-            self.vol_slider.show()
+            self.vol_box.show()
 
     def set_volume(self, value: int) -> None:
         self.vol_slider.blockSignals(True)
         self.vol_slider.setValue(value)
         self.vol_slider.blockSignals(False)
-        self.vol_slider.setToolTip(f"Volume: {value}%")
+        self._show_volume(value)
 
     # ---- download ----
 
@@ -890,7 +950,7 @@ class DownloadRow(QFrame):
         self.status_lbl.setStyleSheet("color: #fca5a5; font-size: 11px;")
         self.status_lbl.show()
         if self.is_library:
-            self.vol_slider.hide()
+            self.vol_box.hide()
 
 
 # ============================ Mixer ============================
@@ -1018,6 +1078,7 @@ class Mixer(QObject):
     track_state_changed = Signal(str)    # key: lo stato della sua riga è cambiato
     changed = Signal()                   # riepilogo cambiato (titoli, play/pausa)
     track_failed = Signal(str, str)      # key, messaggio
+    volume_changed = Signal(str, int)    # key, volume della traccia 0–100
 
     def __init__(self, config: Config, parent: QObject | None = None):
         super().__init__(parent)
@@ -1063,6 +1124,29 @@ class Mixer(QObject):
 
     def muted(self) -> bool:
         return self._muted
+
+    def keys(self) -> list[str]:
+        return list(self._tracks)
+
+    def track_path(self, key: str) -> str:
+        t = self._tracks.get(key)
+        return t.path if t else ""
+
+    def position(self, key: str) -> tuple[int, int]:
+        """(posizione, durata) in ms; durata 0 se non ancora nota."""
+        t = self._tracks.get(key)
+        if not t:
+            return 0, 0
+        return t.player.position(), max(0, t.player.duration())
+
+    def seek(self, key: str, ms: int) -> None:
+        t = self._tracks.get(key)
+        if t and t.player.isSeekable():
+            t.player.setPosition(max(0, ms))
+
+    def remove_track(self, key: str) -> None:
+        """Toglie un suono dal mix (con dissolvenza), anche se il mix è in pausa."""
+        self._remove(key, fade=True)
 
     # ---- comandi ----
 
@@ -1128,6 +1212,7 @@ class Mixer(QObject):
         if t:
             t.set_gain(self._gain(key))
         self._save_timer.start()
+        self.volume_changed.emit(key, self.config.track_volumes[key])
 
     def set_master(self, value: int) -> None:
         self.config.volume = _clamp_vol(value)
@@ -1205,9 +1290,101 @@ class Mixer(QObject):
                 t.audio.setDevice(default)
 
 
+class MixStrip(QWidget):
+    """Un suono del mix nel riquadro in fondo: nome, avanzamento con i tempi
+    (si trascina o si clicca per spostarsi), volume e ✕ per toglierlo."""
+
+    HEIGHT = 46
+
+    def __init__(self, mixer: "Mixer", key: str, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.mixer = mixer
+        self.key = key
+        self.path = mixer.track_path(key)
+        self.setFixedHeight(self.HEIGHT)
+
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(0, 2, 0, 2)
+        lay.setSpacing(2)
+
+        top = QHBoxLayout()
+        top.setSpacing(6)
+        self._title_full = Path(self.path).stem
+        self.title_lbl = QLabel(self._title_full)
+        self.title_lbl.setObjectName("strip")
+        self.title_lbl.setToolTip(Path(self.path).name)
+        self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.title_lbl.setMinimumWidth(0)
+        top.addWidget(self.title_lbl, 1)
+        self.time_lbl = QLabel()
+        self.time_lbl.setObjectName("info")
+        top.addWidget(self.time_lbl)
+        self.remove_btn = QPushButton("✕")
+        self.remove_btn.setObjectName("strip_x")
+        self.remove_btn.setToolTip("Togli dal mix")
+        self.remove_btn.setCursor(Qt.PointingHandCursor)
+        self.remove_btn.clicked.connect(lambda: self.mixer.remove_track(self.key))
+        top.addWidget(self.remove_btn)
+        lay.addLayout(top)
+
+        bottom = QHBoxLayout()
+        bottom.setSpacing(10)
+        self.seek = JumpSlider()
+        self.seek.setObjectName("seek")
+        self.seek.setToolTip("Avanzamento: clicca o trascina per spostarti")
+        self.seek.sliderMoved.connect(self._on_seek_moved)
+        self.seek.sliderReleased.connect(lambda: self.mixer.seek(self.key, self.seek.value()))
+        bottom.addWidget(self.seek, 3)
+        vol_box, self.vol_slider, self.vol_pct = _volume_box(12)
+        self.vol_slider.setValue(self.mixer.volume(self.path))
+        self.vol_pct.setText(f"{self.vol_slider.value()}%")
+        self.vol_slider.valueChanged.connect(self._on_volume)
+        bottom.addWidget(vol_box, 2)
+        lay.addLayout(bottom)
+
+        self.update_position()
+
+    def _on_seek_moved(self, value: int) -> None:
+        _pos, dur = self.mixer.position(self.key)
+        self.time_lbl.setText(f"{_fmt_time(value)} / {_fmt_time(dur)}")
+        if not self.seek.isSliderDown():  # click sulla barra: sposta subito
+            self.mixer.seek(self.key, value)
+
+    def _on_volume(self, value: int) -> None:
+        self.vol_pct.setText(f"{value}%")
+        self.vol_slider.setToolTip(f"Volume di questo suono: {value}%")
+        self.mixer.set_volume(self.path, value)
+
+    def set_volume(self, value: int) -> None:
+        self.vol_slider.blockSignals(True)
+        self.vol_slider.setValue(value)
+        self.vol_slider.blockSignals(False)
+        self.vol_pct.setText(f"{value}%")
+
+    def update_position(self) -> None:
+        if self.seek.isSliderDown():
+            return
+        pos, dur = self.mixer.position(self.key)
+        self.seek.setEnabled(dur > 0)
+        self.seek.blockSignals(True)
+        self.seek.setRange(0, max(1, dur))
+        self.seek.setValue(min(pos, dur) if dur else 0)
+        self.seek.blockSignals(False)
+        self.time_lbl.setText(f"{_fmt_time(pos)} / {_fmt_time(dur)}" if dur else "")
+
+    def resizeEvent(self, event) -> None:  # noqa: N802
+        super().resizeEvent(event)
+        fm = self.title_lbl.fontMetrics()
+        self.title_lbl.setText(fm.elidedText(self._title_full, Qt.ElideRight,
+                                             max(40, self.title_lbl.width() - 4)))
+
+
 class MixerWidget(QFrame):
-    """Controlli generali in fondo al pannello: play/pausa di tutto il mix,
-    cosa suona, ripetizione, muto e volume generale."""
+    """Il mix in fondo al pannello: play/pausa di tutto il mix, una striscia
+    per ogni suono (avanzamento, volume, togli), ripetizione, muto e volume
+    generale."""
+
+    MAX_STRIPS_VISIBLE = 4   # oltre, le strisce scorrono
 
     def __init__(self, mixer: Mixer, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1228,7 +1405,18 @@ class MixerWidget(QFrame):
                 background: transparent; border: none; padding: 2px;
                 min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px;
             }
-        """ + _SLIDER_QSS)
+            QLabel#strip { color: #ffb27a; font-weight: 600; font-size: 11px; }
+            QPushButton#strip_x {
+                background: transparent; border: none; color: #c9a98c; padding: 0;
+                min-width: 18px; max-width: 18px; min-height: 18px; max-height: 18px;
+            }
+            QPushButton#strip_x:hover { color: #fff4e8; }
+            QFrame#sep { background: #5a3e2a; max-height: 1px; min-height: 1px; border: none; }
+            QScrollArea { background: transparent; border: none; }
+            QScrollBar:vertical { background: transparent; width: 6px; }
+            QScrollBar::handle:vertical { background: #6e4d34; border-radius: 3px; }
+            QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+        """ + _SLIDER_QSS + _SEEK_QSS)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
@@ -1255,6 +1443,32 @@ class MixerWidget(QFrame):
         names.addWidget(self.info_lbl)
         top.addLayout(names, 1)
         lay.addLayout(top)
+
+        # Strisce: una per suono del mix
+        self._strips: dict[str, MixStrip] = {}
+        self.strips_box = QWidget()
+        self.strips_lay = QVBoxLayout(self.strips_box)
+        self.strips_lay.setContentsMargins(0, 0, 0, 0)
+        self.strips_lay.setSpacing(4)
+        self.strips_scroll = QScrollArea()
+        self.strips_scroll.setWidgetResizable(True)
+        self.strips_scroll.setWidget(self.strips_box)
+        self.strips_box.setAutoFillBackground(False)
+        self.strips_scroll.viewport().setAutoFillBackground(False)
+        self.strips_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.strips_scroll.setFrameShape(QFrame.NoFrame)
+        self.sep_top = QFrame()
+        self.sep_top.setObjectName("sep")
+        self.sep_bottom = QFrame()
+        self.sep_bottom.setObjectName("sep")
+        lay.addWidget(self.sep_top)
+        lay.addWidget(self.strips_scroll)
+        lay.addWidget(self.sep_bottom)
+
+        # Avanzamento aggiornato due volte al secondo, solo a pannello aperto
+        self._pos_timer = QTimer(self)
+        self._pos_timer.setInterval(500)
+        self._pos_timer.timeout.connect(self._update_positions)
 
         # Riga 2: ripetizione, muto, volume generale
         ctrl = QHBoxLayout()
@@ -1290,6 +1504,7 @@ class MixerWidget(QFrame):
         lay.addLayout(ctrl)
 
         self.mixer.changed.connect(self._refresh)
+        self.mixer.volume_changed.connect(self._on_volume_synced)
         self._refresh()
 
     def _refresh(self) -> None:
@@ -1298,15 +1513,52 @@ class MixerWidget(QFrame):
         self.play_btn.setEnabled(bool(titles))
         self.play_btn.setIcon(_filled_pause_icon(18) if playing else _filled_play_icon(18))
         self.play_btn.setToolTip("Metti in pausa il mix" if playing else "Riproduci il mix")
-        self._title_full = " + ".join(titles) if titles else "Nessun suono nel mix"
-        self.track_lbl.setToolTip(" + ".join(titles))
-        self._apply_elided_title()
         if not titles:
+            self._title_full = "Nessun suono nel mix"
             self.info_lbl.setText("Premi ▶ su un suono per aggiungerlo")
         else:
             n = len(titles)
-            what = "1 suono" if n == 1 else f"{n} suoni"
-            self.info_lbl.setText(f"{what} · {'in riproduzione' if playing else 'in pausa'}")
+            self._title_full = "Il tuo mix · " + ("1 suono" if n == 1 else f"{n} suoni")
+            self.info_lbl.setText("in riproduzione" if playing else "in pausa")
+        self.track_lbl.setToolTip(" + ".join(titles))
+        self._apply_elided_title()
+        self._sync_strips()
+
+    def _sync_strips(self) -> None:
+        keys = self.mixer.keys()
+        for key in [k for k in self._strips if k not in keys]:
+            strip = self._strips.pop(key)
+            strip.setParent(None)
+            strip.deleteLater()
+        for key in keys:
+            if key not in self._strips:
+                strip = MixStrip(self.mixer, key)
+                self._strips[key] = strip
+                self.strips_lay.addWidget(strip)
+        n = len(keys)
+        visible = min(n, self.MAX_STRIPS_VISIBLE)
+        self.strips_scroll.setFixedHeight(
+            visible * MixStrip.HEIGHT + max(0, visible - 1) * self.strips_lay.spacing())
+        for w in (self.strips_scroll, self.sep_top, self.sep_bottom):
+            w.setVisible(n > 0)
+
+    def _on_volume_synced(self, key: str, value: int) -> None:
+        strip = self._strips.get(key)
+        if strip:
+            strip.set_volume(value)
+
+    def _update_positions(self) -> None:
+        for strip in self._strips.values():
+            strip.update_position()
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._update_positions()
+        self._pos_timer.start()
+
+    def hideEvent(self, event) -> None:  # noqa: N802
+        super().hideEvent(event)
+        self._pos_timer.stop()
 
     def _apply_elided_title(self) -> None:
         fm = self.track_lbl.fontMetrics()
@@ -1489,6 +1741,9 @@ class PopupWindow(QWidget):
         self.mixer.track_failed.connect(self._on_track_failed)
         self.mixer_widget = MixerWidget(self.mixer)
         inner.addWidget(self.mixer_widget)
+        self.mixer.volume_changed.connect(self._sync_volume)
+        # il riquadro del mix cresce con i suoni: il pannello si adatta
+        self.mixer.changed.connect(self._resize_animated)
 
         # Animazione
         self._anim = QPropertyAnimation(self, b"geometry")
@@ -1535,11 +1790,18 @@ class PopupWindow(QWidget):
         self._at_top = at_top
         # Altezza: base 250 (header + url + mixer) + 72 per riga (max 6 visibili,
         # le altre via scroll). Al massimo l'85% dell'altezza schermo.
-        h = max(POPUP_H_MIN, 250 + 72 * min(len(self._rows), 6))
+        h = max(POPUP_H_MIN, 250 + 72 * min(len(self._rows), 6) + self._strips_height())
         h = min(h, int(avail.height() * 0.85))
         x = avail.left() + POPUP_MARGIN if at_left else avail.right() - POPUP_W - POPUP_MARGIN + 1
         y = avail.top() + POPUP_MARGIN if at_top else avail.bottom() - h - POPUP_MARGIN + 1
         return QRect(x, y, POPUP_W, h)
+
+    def _strips_height(self) -> int:
+        """Altezza in più del riquadro del mix per le strisce dei suoni."""
+        mw = self.mixer_widget
+        if not mw.strips_scroll.isVisibleTo(mw):
+            return 0
+        return mw.strips_scroll.maximumHeight() + 2 * (1 + mw.layout().spacing())
 
     def _offscreen_geometry(self, target: QRect) -> QRect:
         # parte fuori schermo dal lato della barra e scivola dentro
@@ -1670,6 +1932,12 @@ class PopupWindow(QWidget):
         for row in self._rows.values():
             if row.is_library and row.key == key:
                 row.set_play_state(self.mixer.state(key))
+
+    @Slot(str, int)
+    def _sync_volume(self, key: str, value: int) -> None:
+        for row in self._rows.values():
+            if row.is_library and row.key == key:
+                row.set_volume(value)
 
     @Slot(str, str)
     def _on_track_failed(self, key: str, msg: str) -> None:

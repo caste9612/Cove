@@ -60,8 +60,9 @@ chmod +x Cove-*-x86_64.AppImage
 - **Original quality**: the audio is kept in its original format (Opus, about 160 kbps), without being
   converted again. A link copied to the clipboard is offered when the panel opens.
 - **Mixer**: every sound in the library has its own play button and volume, and several can play at
-  once. The bar at the bottom of the panel pauses and resumes the whole mix and has the general volume,
-  mute and repeat. The mix comes back, paused, the next time Cove starts.
+  once. At the bottom of the panel, each sound in the mix gets a strip with its progress (click or drag
+  to move through it), its volume and ✕ to take it out of the mix, plus play/pause for the whole mix,
+  general volume, mute and repeat. The mix comes back, paused, the next time Cove starts.
 - **Media keys**: the play and pause keys of keyboards and headphones pause and resume the mix from
   anywhere, and still reach other players when Cove isn't the one playing. Cove also shows up in the
   Windows media controls, or in the media widgets of Linux desktops (MPRIS), with what is playing.
