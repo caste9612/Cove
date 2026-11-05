@@ -1,7 +1,8 @@
 """
 Cove — Tray app per scaricare audio YouTube alla massima qualità (Opus nativo)
-e riprodurlo direttamente nel pannello. Pensato per audio di concentrazione
-(rumore bianco, pioggia, drone ambient).
+e riprodurlo direttamente nel pannello, anche più file insieme (mixer).
+Pensato per audio di concentrazione (rumore bianco, pioggia, drone ambient).
+Gira su Windows e su Linux.
 """
 from __future__ import annotations
 
@@ -10,14 +11,54 @@ import sys
 import traceback
 from pathlib import Path
 
+IS_WIN = sys.platform == "win32"
+
+# Cartella dell'app: quella di app.py (su Windows Cove.exe avvia
+# runtime\pythonw.exe app.py, su Linux l'AppRun dell'AppImage fa lo stesso)
+APP_DIR = Path(__file__).resolve().parent
+
+
+def _data_dir() -> Path:
+    """Dove Cove scrive config, log, download e yt-dlp aggiornato. Su Windows
+    è la cartella dell'app (installata per l'utente, quindi scrivibile); su
+    Linux l'AppImage è in sola lettura, quindi ~/.local/share/Cove."""
+    if IS_WIN:
+        return APP_DIR
+    base = os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+    return Path(base) / "Cove"
+
+
+DATA_DIR = _data_dir()
+try:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
+
 # Forziamo il backend FFmpeg di QtMultimedia per supportare Opus/WebM
-# su Windows senza dipendere dai codec installati nel sistema.
+# senza dipendere dai codec installati nel sistema.
 os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
+# Linux: uscita audio via PulseAudio (che PipeWire offre con pipewire-pulse).
+# Il backend PipeWire nativo di Qt 6.10 a volte si blocca nel creare
+# l'uscita audio, e con lui tutta l'app.
+if not IS_WIN:
+    os.environ.setdefault("QT_AUDIO_BACKEND", "pulseaudio")
+
+# Su Wayland un'app non può scegliere dove mettere le sue finestre: il
+# pannello finirebbe affiancato alle altre (nei compositor a tiling) o al
+# centro. Con XWayland (xcb) resta una finestra flottante nell'angolo scelto;
+# se XWayland manca si usa Wayland. Vale anche se QT_QPA_PLATFORM chiede
+# Wayland per tutte le app Qt (lo fanno molte configurazioni); per forzare
+# un'altra piattaforma solo per Cove c'è COVE_QT_PLATFORM.
+if not IS_WIN:
+    if os.environ.get("COVE_QT_PLATFORM"):
+        os.environ["QT_QPA_PLATFORM"] = os.environ["COVE_QT_PLATFORM"]
+    elif os.environ.get("WAYLAND_DISPLAY") and os.environ.get("DISPLAY"):
+        os.environ["QT_QPA_PLATFORM"] = "xcb;wayland"
 
 # ---- Logging a file fin dal boot: pythonw non ha console, quindi stdout e
 # stderr andrebbero persi. Cattura anche le eccezioni non gestite.
 def _early_log_setup() -> None:
-    log_path = Path(__file__).resolve().parent / "cove.log"
+    log_path = DATA_DIR / "cove.log"
     try:
         log_file = open(log_path, "a", encoding="utf-8", buffering=1)
     except OSError:
@@ -49,17 +90,16 @@ import time
 import urllib.request
 import zipfile
 from contextlib import contextmanager
-from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from PySide6.QtCore import (
-    Qt, QEasingCurve, QEvent, QObject, QPointF, QProcess, QProcessEnvironment,
-    QPropertyAnimation, QRect, QRectF, QSize, QUrl, QTimer, QVariantAnimation,
-    Signal, Slot,
+    Qt, QEasingCurve, QEvent, QLockFile, QObject, QPointF, QProcess,
+    QProcessEnvironment, QPropertyAnimation, QRect, QRectF, QSize, QUrl, QTimer,
+    QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QGuiApplication, QIcon, QPainter, QPainterPath, QPen, QPixmap,
-    QPolygonF,
+    QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter,
+    QPainterPath, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
@@ -72,11 +112,11 @@ from PySide6.QtWidgets import (
 
 # ============================ Config persistente ============================
 
-# Cartella dell'app: quella di app.py (Cove.exe avvia runtime\pythonw.exe app.py)
-APP_DIR = Path(__file__).resolve().parent
-CONFIG_PATH = APP_DIR / "config.json"
+CONFIG_PATH = DATA_DIR / "config.json"
 BUILTIN_DIR = APP_DIR / "audio"
-DEFAULT_DOWNLOAD_DIR = BUILTIN_DIR
+# Windows: i download stanno accanto ai suoni inclusi, nella cartella
+# dell'app. Linux: l'AppImage è in sola lettura, quindi in DATA_DIR.
+DEFAULT_DOWNLOAD_DIR = BUILTIN_DIR if IS_WIN else DATA_DIR / "audio"
 # Suoni inclusi (tools/make_presets.py): sempre in libreria, in fondo, anche
 # se la cartella di download è un'altra
 BUILTIN_SOUNDS = ("phon.opus", "phon2.opus", "drone.opus", "pioggia.opus")
@@ -95,25 +135,69 @@ YT_VIDEO_RE = re.compile(
 )
 
 
+TRACK_VOLUME_DEFAULT = 70
+PANEL_CORNERS = ("auto", "bottom-right", "top-right", "bottom-left", "top-left")
+
+
+def _clamp_vol(v) -> int:
+    return max(0, min(100, int(v)))
+
+
+BUILTIN_PREFIX = "builtin:"
+
+
+def path_key(p: str | Path) -> str:
+    """Chiave unica e stabile di un file, usata anche in config.json. Lo
+    stesso file può arrivare con percorsi scritti in modo diverso (relativo,
+    maiuscole su Windows); quelli nella cartella audio dell'app valgono per
+    nome, perché l'AppImage è montata ogni volta in un percorso diverso."""
+    rp = Path(p).resolve()
+    if os.path.normcase(str(rp.parent)) == os.path.normcase(str(BUILTIN_DIR.resolve())):
+        return BUILTIN_PREFIX + rp.name
+    return os.path.normcase(str(rp))
+
+
+def path_from_key(key: str) -> Path:
+    if key.startswith(BUILTIN_PREFIX):
+        return BUILTIN_DIR / key[len(BUILTIN_PREFIX):]
+    return Path(key)
+
+
 @dataclass
 class Config:
     download_dir: Path = DEFAULT_DOWNLOAD_DIR
     loop: bool = True
-    volume: int = 70        # 0–100
-    last_track: str = ""    # ricaricato in pausa all'avvio
+    volume: int = 70        # volume generale (master), 0–100
+    # file del mix (path_key): all'avvio tornano nel mix in pausa
+    mix: list[str] = field(default_factory=list)
+    track_volumes: dict[str, int] = field(default_factory=dict)  # path_key → 0–100
+    # angolo del pannello: "auto" lo mette dalla parte della barra di sistema
+    panel_corner: str = "auto"
     welcomed: bool = False  # notifica "Cove attivo" già mostrata (solo al primo avvio)
+    # suoni inclusi tolti dalla libreria (nomi file): se stanno fuori dalla
+    # cartella di download (Linux, AppImage in sola lettura) si nascondono
+    hidden_builtins: list[str] = field(default_factory=list)
 
     @classmethod
     def load(cls) -> "Config":
         if CONFIG_PATH.exists():
             try:
                 data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                mix = [str(p) for p in data.get("mix", []) if p]
+                if "mix" not in data and data.get("last_track"):  # config ≤ 0.2
+                    mix = [path_key(data["last_track"])]
+                corner = str(data.get("panel_corner", "auto"))
                 return cls(
                     download_dir=Path(data.get("download_dir", str(DEFAULT_DOWNLOAD_DIR))),
                     loop=bool(data.get("loop", True)),
-                    volume=max(0, min(100, int(data.get("volume", 70)))),
-                    last_track=str(data.get("last_track", "")),
+                    volume=_clamp_vol(data.get("volume", 70)),
+                    mix=mix,
+                    track_volumes={str(k): _clamp_vol(v)
+                                   for k, v in (data.get("track_volumes") or {}).items()},
+                    panel_corner=corner if corner in PANEL_CORNERS else "auto",
                     welcomed=bool(data.get("welcomed", False)),
+                    hidden_builtins=[str(n) for n in data.get("hidden_builtins", [])
+                                     if n in BUILTIN_SOUNDS],
                 )
             except Exception:
                 pass
@@ -121,9 +205,12 @@ class Config:
 
     def save(self) -> None:
         data = {"download_dir": str(self.download_dir), "loop": self.loop,
-                "volume": self.volume, "last_track": self.last_track, "welcomed": self.welcomed}
+                "volume": self.volume, "mix": self.mix, "track_volumes": self.track_volumes,
+                "panel_corner": self.panel_corner, "welcomed": self.welcomed,
+                "hidden_builtins": self.hidden_builtins}
         try:
-            CONFIG_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+            CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False),
+                                   encoding="utf-8")
         except OSError as e:
             print(f"[config] salvataggio fallito: {e}", file=sys.stderr)
 
@@ -152,10 +239,11 @@ def _draw_play_icon(size: int, fg: str, bg: str) -> QPixmap:
 
 
 def make_icon(fg: str = "#ff8a3d", bg: str = "#1a1410") -> QIcon:
-    """Icona dell'app: carica icon.ico se presente, altrimenti la disegna."""
-    ico_path = APP_DIR / "icon.ico"
-    if ico_path.exists():
-        return QIcon(str(ico_path))
+    """Icona dell'app: icon.ico (Windows) o icon.png (Linux) se presenti,
+    altrimenti la disegna."""
+    for name in (("icon.ico", "icon.png") if IS_WIN else ("icon.png", "icon.ico")):
+        if (APP_DIR / name).exists():
+            return QIcon(str(APP_DIR / name))
     icon = QIcon()
     for s in (16, 20, 24, 32, 40, 48, 64, 128, 256):
         icon.addPixmap(_draw_play_icon(s, fg, bg))
@@ -266,7 +354,7 @@ def make_folder_icon(size: int = 18, fg: str = "#ff8a3d") -> QIcon:
 # arrivano da PyPI in YTDLP_DIR, accanto all'app; finché non ce n'è una si usa
 # quella inclusa in runtime/.
 
-YTDLP_DIR = APP_DIR / "ytdlp"
+YTDLP_DIR = DATA_DIR / "ytdlp"
 YTDLP_CHECK_EVERY = 24 * 3600   # secondi tra due controlli periodici su PyPI
 YTDLP_RETRY_AFTER = 3600        # dopo un download fallito basta un'ora dall'ultimo
 
@@ -424,10 +512,37 @@ class YtDlpUpdater(QObject):
 
 
 def _pythonw() -> str:
-    """pythonw accanto all'interprete corrente: nessuna finestra console."""
+    """pythonw accanto all'interprete corrente: nessuna finestra console (su
+    Linux non esiste e non serve, si usa l'interprete stesso)."""
     exe = Path(sys.executable)
     w = exe.with_name("pythonw.exe")
-    return str(w if w.exists() else exe)
+    return str(w if IS_WIN and w.exists() else exe)
+
+
+def reveal_in_file_manager(path: Path) -> None:
+    """Apre il file manager sulla cartella di path, con path selezionato se
+    è un file e il sistema lo permette."""
+    if IS_WIN:
+        if path.is_file():
+            subprocess.Popen(["explorer", "/select,", str(path)])
+        else:
+            subprocess.Popen(["explorer", str(path)])
+        return
+    if path.is_file():
+        # org.freedesktop.FileManager1 (Dolphin, Nautilus, Thunar, Nemo…)
+        # apre la cartella con il file selezionato
+        try:
+            from PySide6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+            fm = QDBusInterface("org.freedesktop.FileManager1", "/org/freedesktop/FileManager1",
+                                "org.freedesktop.FileManager1", QDBusConnection.sessionBus())
+            if fm.isValid():
+                reply = fm.call("ShowItems", [QUrl.fromLocalFile(str(path)).toString()], "")
+                if reply.type() != QDBusMessage.ErrorMessage:
+                    return
+        except Exception as e:
+            print(f"[file manager] {type(e).__name__}: {e}", file=sys.stderr)
+        path = path.parent
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
 def _num(s: str) -> float:
@@ -548,11 +663,37 @@ class Download(QObject):
             self.finished.emit(self.row_id, "", False, "impossibile avviare yt-dlp")
 
 
-# ============================ UI: riga singolo download ============================
+# ============================ UI: riga della libreria ============================
+
+_SLIDER_QSS = """
+    QSlider::groove:horizontal { height: 4px; background: #1a1410; border-radius: 2px; }
+    QSlider::sub-page:horizontal { background: #ff8a3d; border-radius: 2px; }
+    QSlider::add-page:horizontal { background: #1a1410; border-radius: 2px; }
+    QSlider::handle:horizontal {
+        background: #fff4e8; width: 10px; height: 10px; margin: -4px 0; border-radius: 5px;
+    }
+    QSlider::handle:horizontal:hover { background: #ffffff; }
+"""
+
+# Aspetto del pulsante play di una riga: fuori dal mix, nel mix in pausa, in riproduzione
+_TOGGLE_QSS = {
+    "off": "background: transparent; border: 1px solid #6e4d34;",
+    "paused": "background: #6e4d34; border: 1px solid #6e4d34;",
+    "playing": "background: #ff8a3d; border: 1px solid #ff8a3d;",
+}
+_TOGGLE_BASE_QSS = ("QPushButton {{ {bg} border-radius: 11px; padding: 0;"
+                    " min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px; }}"
+                    " QPushButton:hover {{ border: 1px solid #ffa66b; }}")
+
 
 class DownloadRow(QFrame):
+    """Riga del pannello. Un file in libreria ha il suo play/pausa e il suo
+    volume nel mixer, più cartella ed elimina; un download mostra progresso,
+    stato e Annulla e, finito, diventa una riga di libreria."""
+
     open_folder_requested = Signal(str)
-    play_requested = Signal(str)
+    toggle_requested = Signal(str)        # file_path: entra/esce dal mix
+    volume_requested = Signal(str, int)   # file_path, 0–100
     delete_requested = Signal(str)
     cancel_requested = Signal(int)
     dismiss_requested = Signal(int)
@@ -563,7 +704,9 @@ class DownloadRow(QFrame):
         self.row_id = row_id
         self.url = url
         self.file_path = existing_file
+        self.key = path_key(existing_file) if existing_file else ""
         self.is_library = bool(existing_file)
+        self._play_state = ""
         self.setObjectName("DownloadRow")
         self.setStyleSheet("""
             #DownloadRow { background: #2b2018; border-radius: 8px; }
@@ -573,67 +716,94 @@ class DownloadRow(QFrame):
             QProgressBar::chunk { background: #ff8a3d; border-radius: 4px; }
             QPushButton { background: transparent; color: #ff8a3d; border: 1px solid #6e4d34; border-radius: 4px; padding: 2px 8px; font-size: 11px; }
             QPushButton:hover { background: #5a3e2a; }
-        """)
+            QPushButton#icon {
+                border: none; padding: 0; color: #c9a98c;
+                min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px;
+            }
+            QPushButton#icon:hover { color: #fff4e8; }
+        """ + _SLIDER_QSS)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
         lay.setSpacing(4)
 
+        # Riga 1: titolo, cartella, elimina
+        top = QHBoxLayout()
+        top.setSpacing(2)
         initial_title = Path(existing_file).name if existing_file else self._short_url(url)
         self.title_lbl = QLabel(initial_title)
-        self.title_lbl.setStyleSheet("font-weight: 600; font-size: 12px;")
         self.title_lbl.setWordWrap(False)
         self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title_lbl.setMinimumWidth(0)
         self.title_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._title_full = initial_title
+        top.addWidget(self.title_lbl, 1)
+
+        self.open_btn = QPushButton()
+        self.open_btn.setObjectName("icon")
+        self.open_btn.setIcon(make_folder_icon(16, "#c9a98c"))
+        self.open_btn.setIconSize(QSize(16, 16))
+        self.open_btn.setToolTip("Mostra nella cartella")
+        self.open_btn.setCursor(Qt.PointingHandCursor)
+        self.del_btn = QPushButton("✕")
+        self.del_btn.setObjectName("icon")
+        self.del_btn.setToolTip("Elimina file")
+        self.del_btn.setCursor(Qt.PointingHandCursor)
+        top.addWidget(self.open_btn)
+        top.addWidget(self.del_btn)
 
         self.progress = QProgressBar()
         self.progress.setRange(0, 100)
         self.progress.setValue(100 if self.is_library else 0)
 
+        # Riga 2: play/pausa e volume (libreria) oppure stato e Annulla (download)
         bottom = QHBoxLayout()
-        bottom.setSpacing(6)
-        self.status_lbl = QLabel("Pronto" if self.is_library else "In coda…")
+        bottom.setSpacing(8)
+        self.toggle_btn = QPushButton()
+        self.toggle_btn.setIconSize(QSize(12, 12))
+        self.toggle_btn.setCursor(Qt.PointingHandCursor)
+        self.vol_slider = QSlider(Qt.Horizontal)
+        self.vol_slider.setRange(0, 100)
+        self.vol_slider.setValue(TRACK_VOLUME_DEFAULT)
+        self.vol_slider.setToolTip(f"Volume: {TRACK_VOLUME_DEFAULT}%")
+        self.status_lbl = QLabel("In coda…")
         self.status_lbl.setObjectName("status")
         self.status_lbl.setWordWrap(True)  # gli errori di yt-dlp possono essere lunghi
         self.status_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        if self.is_library:
-            self.status_lbl.setStyleSheet("color: #c9a98c; font-size: 11px;")
-        bottom.addWidget(self.status_lbl, 1)
-
-        self.open_btn = QPushButton("Cartella")
-        self.play_btn = QPushButton("Riproduci")
         self.cancel_btn = QPushButton("Annulla")
-        self.del_btn = QPushButton("✕")
-        self.del_btn.setToolTip("Elimina file")
+        bottom.addWidget(self.toggle_btn)
+        bottom.addWidget(self.vol_slider, 1)
+        bottom.addWidget(self.status_lbl, 1)
+        bottom.addWidget(self.cancel_btn)
+
         self.open_btn.clicked.connect(lambda: self.open_folder_requested.emit(self.file_path))
-        self.play_btn.clicked.connect(lambda: self.play_requested.emit(self.file_path))
+        self.toggle_btn.clicked.connect(lambda: self.toggle_requested.emit(self.file_path))
+        self.vol_slider.valueChanged.connect(self._on_volume)
         self.cancel_btn.clicked.connect(lambda: self.cancel_requested.emit(self.row_id))
         self.del_btn.clicked.connect(self._on_del_clicked)
-        if self.is_library:
-            self.open_btn.show()
-            self.play_btn.show()
-            self.del_btn.show()
-            self.cancel_btn.hide()
-            self.progress.hide()
-        else:
-            self.open_btn.hide()
-            self.play_btn.hide()
-            self.del_btn.hide()
-        bottom.addWidget(self.open_btn)
-        bottom.addWidget(self.play_btn)
-        bottom.addWidget(self.cancel_btn)
-        bottom.addWidget(self.del_btn)
 
-        lay.addWidget(self.title_lbl)
+        lay.addLayout(top)
         lay.addWidget(self.progress)
         lay.addLayout(bottom)
+
+        self.set_play_state("off")
+        if self.is_library:
+            self._show_library()
+        else:
+            for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_slider):
+                w.hide()
 
     @staticmethod
     def _short_url(url: str) -> str:
         m = re.search(r"(?:v=|youtu\.be/)([\w-]{11})", url)
         return f"YouTube • {m.group(1)}" if m else url[:60]
+
+    def _show_library(self) -> None:
+        for w in (self.progress, self.cancel_btn, self.status_lbl):
+            w.hide()
+        for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_slider):
+            w.show()
+        self.del_btn.setToolTip("Elimina file")
 
     def _apply_elided_title(self) -> None:
         fm = self.title_lbl.fontMetrics()
@@ -650,11 +820,44 @@ class DownloadRow(QFrame):
         else:  # download fallito o annullato: toglie solo la riga
             self.dismiss_requested.emit(self.row_id)
 
+    def _on_volume(self, value: int) -> None:
+        self.vol_slider.setToolTip(f"Volume: {value}%")
+        self.volume_requested.emit(self.file_path, value)
+
     def _show_dismiss(self) -> None:
         self.progress.hide()
         self.cancel_btn.hide()
         self.del_btn.setToolTip("Rimuovi dalla lista")
         self.del_btn.show()
+
+    # ---- stato nel mixer ----
+
+    def set_play_state(self, state: str) -> None:
+        """"off" fuori dal mix, "paused" nel mix in pausa, "playing" in riproduzione."""
+        if state == self._play_state:
+            return
+        self._play_state = state
+        self.toggle_btn.setStyleSheet(_TOGGLE_BASE_QSS.format(bg=_TOGGLE_QSS[state]))
+        if state == "playing":
+            self.toggle_btn.setIcon(_filled_pause_icon(12, "#1a1410"))
+            self.toggle_btn.setToolTip("Togli dal mix")
+        else:
+            self.toggle_btn.setIcon(_filled_play_icon(12, "#fff4e8" if state == "paused" else "#ff8a3d"))
+            self.toggle_btn.setToolTip("Riprendi il mix" if state == "paused" else "Aggiungi al mix")
+        weight = "700" if state != "off" else "600"
+        color = "#ffb27a" if state != "off" else "#fff4e8"
+        self.title_lbl.setStyleSheet(f"font-weight: {weight}; font-size: 12px; color: {color};")
+        if state != "off" and self.is_library:  # una nuova prova toglie l'errore
+            self.status_lbl.hide()
+            self.vol_slider.show()
+
+    def set_volume(self, value: int) -> None:
+        self.vol_slider.blockSignals(True)
+        self.vol_slider.setValue(value)
+        self.vol_slider.blockSignals(False)
+        self.vol_slider.setToolTip(f"Volume: {value}%")
+
+    # ---- download ----
 
     @Slot(float, str)
     def on_progress(self, pct: float, status: str) -> None:
@@ -665,18 +868,13 @@ class DownloadRow(QFrame):
     def on_finished(self, file_path: str, ok: bool, error: str) -> None:
         if ok:
             self.file_path = file_path
+            self.key = path_key(file_path)
             self._title_full = Path(file_path).name
             self.title_lbl.setToolTip(self._title_full)
             self._apply_elided_title()
             self.progress.setValue(100)
-            self.progress.hide()
-            self.cancel_btn.hide()
-            self.status_lbl.setText("Pronto")
-            self.status_lbl.setStyleSheet("color: #6ee7b7; font-size: 11px;")
             self.is_library = True
-            self.open_btn.show()
-            self.play_btn.show()
-            self.del_btn.show()
+            self._show_library()
         else:
             self.status_lbl.setText(f"Errore: {error}")
             self.status_lbl.setStyleSheet("color: #fca5a5; font-size: 11px;")
@@ -690,39 +888,336 @@ class DownloadRow(QFrame):
     def show_error(self, text: str) -> None:
         self.status_lbl.setText(text)
         self.status_lbl.setStyleSheet("color: #fca5a5; font-size: 11px;")
+        self.status_lbl.show()
+        if self.is_library:
+            self.vol_slider.hide()
 
 
-# ============================ Player integrato ============================
+# ============================ Mixer ============================
 
-def _fmt_time(ms: int) -> str:
-    if ms <= 0:
-        return "0:00"
-    s = ms // 1000
-    m, s = divmod(s, 60)
-    h, m = divmod(m, 60)
-    if h:
-        return f"{h}:{m:02d}:{s:02d}"
-    return f"{m}:{s:02d}"
+# Ogni file del mix ha il suo QMediaPlayer (backend FFmpeg) con la sua uscita
+# audio: i flussi li somma il sistema audio. Volume effettivo di una traccia =
+# volume della traccia × volume generale × dissolvenza.
 
+class Track(QObject):
+    """Un file del mix."""
 
-class PlayerWidget(QFrame):
-    """Mini player audio integrato. Usa QMediaPlayer con backend FFmpeg."""
+    ended = Signal(str)          # key: finito (ripetizione spenta)
+    failed = Signal(str, str)    # key, messaggio
 
-    loop_changed = Signal(bool)
-    volume_changed = Signal(int)                         # 0–100, dallo slider
-    track_changed = Signal(str)                          # titolo del brano caricato
-    state_changed = Signal(QMediaPlayer.PlaybackState)
+    FADE_IN_MS = 400   # i preset sono loop senza fade nel file: partirebbero di colpo
+    FADE_OUT_MS = 250
 
-    FADE_IN_MS = 400
-
-    def __init__(self, parent: QWidget | None = None):
+    def __init__(self, key: str, path: str, parent: QObject | None = None):
         super().__init__(parent)
+        self.key = key
+        self.path = path
+        self.player = QMediaPlayer(self)
+        self.audio = QAudioOutput(self)
+        self.player.setAudioOutput(self.audio)
+        self._gain = 0.0   # volume voluto, senza dissolvenza
+        self._k = 0.0      # fattore della dissolvenza, 0–1
+        self._after_fade = None   # "pause" o "dispose" a dissolvenza finita
+        self.audio.setVolume(0.0)
+
+        self._fade = QVariantAnimation(self)
+        self._fade.valueChanged.connect(self._on_fade_step)
+        self._fade.finished.connect(self._on_fade_done)
+
+        self.player.playbackStateChanged.connect(self._on_state)
+        self.player.mediaStatusChanged.connect(self._on_status)
+        self.player.errorOccurred.connect(self._on_error)
+        self.player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
+
+    def set_loop(self, on: bool) -> None:
+        self.player.setLoops(QMediaPlayer.Loops.Infinite if on else QMediaPlayer.Loops.Once)
+
+    def set_gain(self, gain: float) -> None:
+        self._gain = gain
+        self._apply()
+
+    def set_muted(self, muted: bool) -> None:
+        self.audio.setMuted(muted)
+
+    def play(self) -> None:
+        self._after_fade = None
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            if self._k < 1.0:  # interrompe una dissolvenza in uscita
+                self._start_fade(1.0, self.FADE_IN_MS)
+        else:
+            # a zero finché non suona davvero: lì _on_state avvia la dissolvenza
+            self._fade.stop()
+            self._k = 0.0
+            self._apply()
+            self.player.play()
+
+    def pause(self) -> None:
+        if self.player.playbackState() == QMediaPlayer.PlayingState:
+            self._after_fade = "pause"
+            self._start_fade(0.0, self.FADE_OUT_MS)
+        else:
+            self.player.pause()
+
+    def remove(self, fade: bool = True) -> None:
+        """Ferma la traccia e libera il file (finché il player lo tiene aperto
+        Windows non lo lascia eliminare)."""
+        if fade and self.player.playbackState() == QMediaPlayer.PlayingState:
+            self._after_fade = "dispose"
+            self._start_fade(0.0, self.FADE_OUT_MS)
+        else:
+            self._dispose()
+
+    def _dispose(self) -> None:
+        self._fade.stop()
+        for sig in (self.player.playbackStateChanged, self.player.mediaStatusChanged,
+                    self.player.errorOccurred):
+            sig.disconnect()
+        self.player.stop()
+        self.player.setSource(QUrl())
+        self.deleteLater()
+
+    def _apply(self) -> None:
+        self.audio.setVolume(self._gain * self._k)
+
+    def _start_fade(self, end: float, ms: int) -> None:
+        self._fade.stop()
+        self._fade.setStartValue(self._k)
+        self._fade.setEndValue(end)
+        self._fade.setDuration(max(1, int(ms * abs(end - self._k))))
+        self._fade.start()
+
+    def _on_fade_step(self, k: float) -> None:
+        self._k = k
+        self._apply()
+
+    def _on_fade_done(self) -> None:
+        action, self._after_fade = self._after_fade, None
+        if action == "pause":
+            self.player.pause()
+        elif action == "dispose":
+            self._dispose()
+
+    def _on_state(self, state) -> None:
+        if state == QMediaPlayer.PlayingState and self._after_fade is None and self._k < 1.0:
+            self._start_fade(1.0, self.FADE_IN_MS)
+
+    def _on_status(self, status) -> None:
+        if status == QMediaPlayer.EndOfMedia:
+            self.ended.emit(self.key)
+
+    def _on_error(self, err, msg: str) -> None:
+        if err != QMediaPlayer.NoError:
+            self.failed.emit(self.key, msg or str(err))
+
+
+class Mixer(QObject):
+    """Il mix: i file attivi, ognuno con il suo volume, più volume generale,
+    muto e ripetizione. Play/pausa generale ferma e riprende tutto il mix;
+    togliere un file dal mix lo ferma e basta."""
+
+    track_state_changed = Signal(str)    # key: lo stato della sua riga è cambiato
+    changed = Signal()                   # riepilogo cambiato (titoli, play/pausa)
+    track_failed = Signal(str, str)      # key, messaggio
+
+    def __init__(self, config: Config, parent: QObject | None = None):
+        super().__init__(parent)
+        self.config = config
+        self._tracks: dict[str, Track] = {}   # in ordine di ingresso nel mix
+        self._paused = True
+        self._muted = False
+
+        # Volumi salvati a slider fermo, non a ogni passo
+        self._save_timer = QTimer(self)
+        self._save_timer.setSingleShot(True)
+        self._save_timer.setInterval(1000)
+        self._save_timer.timeout.connect(self.config.save)
+
+        # L'uscita segue il dispositivo predefinito del sistema: QAudioOutput
+        # resta su quello che c'era alla sua creazione, quindi cuffie o casse
+        # scelte con Cove aperto non sarebbero usate fino al riavvio.
+        # audioOutputsChanged arriva anche quando cambia il predefinito.
+        self._devices = QMediaDevices(self)
+        self._devices.audioOutputsChanged.connect(self._follow_default_output)
+
+    # ---- stato ----
+
+    def state(self, key: str) -> str:
+        """Stato della riga di key: "off", "paused" o "playing"."""
+        if key not in self._tracks:
+            return "off"
+        return "paused" if self._paused else "playing"
+
+    def is_playing(self) -> bool:
+        return bool(self._tracks) and not self._paused
+
+    def titles(self) -> list[str]:
+        return [Path(t.path).stem for t in self._tracks.values()]
+
+    def playback_state(self) -> QMediaPlayer.PlaybackState:
+        if self.is_playing():
+            return QMediaPlayer.PlayingState
+        return QMediaPlayer.PausedState if self._tracks else QMediaPlayer.StoppedState
+
+    def volume(self, path: str) -> int:
+        return self.config.track_volumes.get(path_key(path), TRACK_VOLUME_DEFAULT)
+
+    def muted(self) -> bool:
+        return self._muted
+
+    # ---- comandi ----
+
+    def toggle_track(self, path: str) -> None:
+        """Il pulsante di una riga: una traccia che suona esce dal mix; una
+        fuori dal mix, o nel mix in pausa, fa (ri)partire tutto il mix."""
+        key = path_key(path)
+        if key in self._tracks and not self._paused:
+            self._remove(key, fade=True)
+            return
+        if key not in self._tracks:
+            self._add(path)
+            self._save_mix()
+        self.play_all()
+
+    def play_all(self) -> None:
+        if not self._tracks:
+            return
+        self._paused = False
+        for t in self._tracks.values():
+            t.play()
+        self._emit_all()
+
+    def pause_all(self) -> None:
+        if not self._tracks or self._paused:
+            return
+        self._paused = True
+        for t in self._tracks.values():
+            t.pause()
+        self._emit_all()
+
+    def toggle_all(self) -> None:
+        if self.is_playing():
+            self.pause_all()
+        else:
+            self.play_all()
+
+    def restore(self, keys: list[str]) -> None:
+        """All'avvio: il mix salvato torna caricato e in pausa."""
+        for key in keys:
+            p = path_from_key(key)
+            if p.is_file() and path_key(p) not in self._tracks:
+                self._add(str(p))
+        self._paused = True
+        self._save_mix()
+        self._emit_all()
+
+    def release(self, path: str) -> None:
+        """Toglie subito il file dal mix e lo chiude (prima di eliminarlo)."""
+        key = path_key(path)
+        if key in self._tracks:
+            self._remove(key, fade=False)
+
+    def forget(self, path: str) -> None:
+        """File eliminato: via anche il suo volume salvato."""
+        if self.config.track_volumes.pop(path_key(path), None) is not None:
+            self.config.save()
+
+    def set_volume(self, path: str, value: int) -> None:
+        key = path_key(path)
+        self.config.track_volumes[key] = _clamp_vol(value)
+        t = self._tracks.get(key)
+        if t:
+            t.set_gain(self._gain(key))
+        self._save_timer.start()
+
+    def set_master(self, value: int) -> None:
+        self.config.volume = _clamp_vol(value)
+        for key, t in self._tracks.items():
+            t.set_gain(self._gain(key))
+        self._save_timer.start()
+
+    def set_muted(self, muted: bool) -> None:
+        self._muted = muted
+        for t in self._tracks.values():
+            t.set_muted(muted)
+
+    def set_loop(self, on: bool) -> None:
+        self.config.loop = on
+        self.config.save()
+        for t in self._tracks.values():
+            t.set_loop(on)
+
+    def shutdown(self) -> None:
+        if self._save_timer.isActive():
+            self._save_timer.stop()
+            self.config.save()
+
+    # ---- internals ----
+
+    def _gain(self, key: str) -> float:
+        vol = self.config.track_volumes.get(key, TRACK_VOLUME_DEFAULT)
+        return vol / 100.0 * self.config.volume / 100.0
+
+    def _add(self, path: str) -> None:
+        key = path_key(path)
+        t = Track(key, path, self)
+        t.set_loop(self.config.loop)
+        t.set_gain(self._gain(key))
+        t.set_muted(self._muted)
+        t.ended.connect(self._on_ended)
+        t.failed.connect(self._on_failed)
+        self._tracks[key] = t
+
+    def _remove(self, key: str, fade: bool) -> None:
+        t = self._tracks.pop(key, None)
+        if t is None:
+            return
+        t.remove(fade)
+        if not self._tracks:
+            self._paused = True
+        self._save_mix()
+        self.track_state_changed.emit(key)
+        self.changed.emit()
+
+    def _save_mix(self) -> None:
+        self.config.mix = list(self._tracks)
+        self.config.save()
+
+    def _emit_all(self) -> None:
+        for key in list(self._tracks):
+            self.track_state_changed.emit(key)
+        self.changed.emit()
+
+    def _on_ended(self, key: str) -> None:
+        self._remove(key, fade=False)
+
+    def _on_failed(self, key: str, msg: str) -> None:
+        print(f"[mixer] {key}: {msg}", file=sys.stderr)
+        self._remove(key, fade=False)
+        self.track_failed.emit(key, msg)
+
+    def _follow_default_output(self) -> None:
+        default = QMediaDevices.defaultAudioOutput()
+        if default.isNull():
+            return
+        for t in self._tracks.values():
+            if default != t.audio.device():
+                print(f"[audio] uscita: {default.description()}", file=sys.stderr)
+                t.audio.setDevice(default)
+
+
+class MixerWidget(QFrame):
+    """Controlli generali in fondo al pannello: play/pausa di tutto il mix,
+    cosa suona, ripetizione, muto e volume generale."""
+
+    def __init__(self, mixer: Mixer, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.mixer = mixer
         self.setObjectName("Player")
         self.setStyleSheet("""
             #Player { background: #2a1f17; border-radius: 10px; border: 1px solid #5a3e2a; }
             QLabel { color: #fff4e8; }
             QLabel#track { font-weight: 600; font-size: 12px; }
-            QLabel#time  { color: #c9a98c; font-size: 10px; }
+            QLabel#info  { color: #c9a98c; font-size: 10px; }
             QPushButton#playbtn {
                 background: #ff8a3d; border: none; border-radius: 16px;
                 min-width: 32px; max-width: 32px; min-height: 32px; max-height: 32px;
@@ -733,271 +1228,140 @@ class PlayerWidget(QFrame):
                 background: transparent; border: none; padding: 2px;
                 min-width: 22px; max-width: 22px; min-height: 22px; max-height: 22px;
             }
-            QSlider::groove:horizontal {
-                height: 4px; background: #1a1410; border-radius: 2px;
-            }
-            QSlider::sub-page:horizontal { background: #ff8a3d; border-radius: 2px; }
-            QSlider::add-page:horizontal { background: #1a1410; border-radius: 2px; }
-            QSlider::handle:horizontal {
-                background: #fff4e8; width: 10px; height: 10px;
-                margin: -4px 0; border-radius: 5px;
-            }
-            QSlider::handle:horizontal:hover { background: #ffffff; }
-        """)
-
-        self._player = QMediaPlayer(self)
-        self._audio = QAudioOutput(self)
-        self._player.setAudioOutput(self._audio)
-        self._audio.setVolume(0.7)
-        self._user_seeking = False
-        self._title_full = ""
-
-        # L'uscita segue il dispositivo predefinito di Windows: QAudioOutput
-        # resta su quello che c'era alla sua creazione, quindi cuffie o casse
-        # scelte con Cove aperto non sarebbero usate fino al riavvio.
-        # audioOutputsChanged arriva anche quando cambia il predefinito.
-        self._devices = QMediaDevices(self)
-        self._devices.audioOutputsChanged.connect(self._follow_default_output)
-
-        # Dissolvenza in entrata a ogni avvio/ripresa: i preset sono loop senza
-        # fade nel file, quindi senza questa partirebbero di colpo.
-        self._fade = QVariantAnimation(self)
-        self._fade.setDuration(self.FADE_IN_MS)
-        self._fade.setStartValue(0.0)
-        self._fade.setEndValue(1.0)
-        self._fade.valueChanged.connect(self._on_fade_step)
+        """ + _SLIDER_QSS)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(12, 10, 12, 10)
         lay.setSpacing(6)
 
-        # Riga 1: titolo
-        self.track_lbl = QLabel("Nessun brano in riproduzione")
+        # Riga 1: play/pausa generale + cosa suona
+        top = QHBoxLayout()
+        top.setSpacing(10)
+        self.play_btn = QPushButton()
+        self.play_btn.setObjectName("playbtn")
+        self.play_btn.setIconSize(QSize(18, 18))
+        self.play_btn.setCursor(Qt.PointingHandCursor)
+        self.play_btn.clicked.connect(self.mixer.toggle_all)
+        top.addWidget(self.play_btn)
+        names = QVBoxLayout()
+        names.setSpacing(0)
+        self.track_lbl = QLabel()
         self.track_lbl.setObjectName("track")
         self.track_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.track_lbl.setMinimumWidth(0)
-        lay.addWidget(self.track_lbl)
+        self.info_lbl = QLabel()
+        self.info_lbl.setObjectName("info")
+        names.addWidget(self.track_lbl)
+        names.addWidget(self.info_lbl)
+        top.addLayout(names, 1)
+        lay.addLayout(top)
 
-        # Riga 2: seek slider + tempo
-        seek_row = QHBoxLayout()
-        seek_row.setSpacing(8)
-        self.pos_slider = QSlider(Qt.Horizontal)
-        self.pos_slider.setRange(0, 0)
-        self.pos_slider.sliderPressed.connect(self._on_seek_pressed)
-        self.pos_slider.sliderReleased.connect(self._on_seek_released)
-        self.pos_slider.sliderMoved.connect(self._on_seek_moved)
-        self.time_lbl = QLabel("0:00 / 0:00")
-        self.time_lbl.setObjectName("time")
-        seek_row.addWidget(self.pos_slider, 1)
-        seek_row.addWidget(self.time_lbl)
-        lay.addLayout(seek_row)
-
-        # Riga 3: controlli (play/pause + volume)
-        ctrl_row = QHBoxLayout()
-        ctrl_row.setSpacing(8)
-        self.play_btn = QPushButton()
-        self.play_btn.setObjectName("playbtn")
-        self.play_btn.setIcon(_filled_play_icon(18))
-        self.play_btn.setIconSize(QSize(18, 18))
-        self.play_btn.setCursor(Qt.PointingHandCursor)
-        self.play_btn.setEnabled(False)
-        self.play_btn.clicked.connect(self.toggle_play)
-        ctrl_row.addWidget(self.play_btn)
-
+        # Riga 2: ripetizione, muto, volume generale
+        ctrl = QHBoxLayout()
+        ctrl.setSpacing(8)
         self.loop_btn = QPushButton()
         self.loop_btn.setObjectName("flat")
         self.loop_btn.setCheckable(True)
         self.loop_btn.setIconSize(QSize(16, 16))
         self.loop_btn.setCursor(Qt.PointingHandCursor)
+        self.loop_btn.setChecked(self.mixer.config.loop)
+        self._apply_loop_icon(self.mixer.config.loop)
         self.loop_btn.toggled.connect(self._on_loop_toggled)
-        ctrl_row.addWidget(self.loop_btn)
-        self.set_loop(True)
-
-        ctrl_row.addStretch(1)
-
+        ctrl.addWidget(self.loop_btn)
+        ctrl.addStretch(1)
+        master = QLabel("Generale")
+        master.setObjectName("info")
+        ctrl.addWidget(master)
         self.vol_icon_btn = QPushButton()
         self.vol_icon_btn.setObjectName("flat")
         self.vol_icon_btn.setIcon(_volume_icon(16))
         self.vol_icon_btn.setIconSize(QSize(16, 16))
         self.vol_icon_btn.setCursor(Qt.PointingHandCursor)
+        self.vol_icon_btn.setToolTip("Muto")
         self.vol_icon_btn.clicked.connect(self._toggle_mute)
-        ctrl_row.addWidget(self.vol_icon_btn)
-
+        ctrl.addWidget(self.vol_icon_btn)
         self.vol_slider = QSlider(Qt.Horizontal)
         self.vol_slider.setRange(0, 100)
-        self.vol_slider.setValue(70)
-        self.vol_slider.setFixedWidth(80)
+        self.vol_slider.setValue(self.mixer.config.volume)
+        self.vol_slider.setFixedWidth(110)
+        self.vol_slider.setToolTip(f"Volume generale: {self.mixer.config.volume}%")
         self.vol_slider.valueChanged.connect(self._on_volume_changed)
-        ctrl_row.addWidget(self.vol_slider)
-        lay.addLayout(ctrl_row)
+        ctrl.addWidget(self.vol_slider)
+        lay.addLayout(ctrl)
 
-        # Segnali del player
-        self._player.positionChanged.connect(self._on_position)
-        self._player.durationChanged.connect(self._on_duration)
-        self._player.playbackStateChanged.connect(self._on_state)
-        self._player.errorOccurred.connect(self._on_error)
+        self.mixer.changed.connect(self._refresh)
+        self._refresh()
 
-    # ---- API pubblica ----
-
-    def load(self, file_path: str) -> bool:
-        """Carica il brano senza farlo partire."""
-        if not file_path or not Path(file_path).exists():
-            return False
-        self._title_full = Path(file_path).name
+    def _refresh(self) -> None:
+        titles = self.mixer.titles()
+        playing = self.mixer.is_playing()
+        self.play_btn.setEnabled(bool(titles))
+        self.play_btn.setIcon(_filled_pause_icon(18) if playing else _filled_play_icon(18))
+        self.play_btn.setToolTip("Metti in pausa il mix" if playing else "Riproduci il mix")
+        self._title_full = " + ".join(titles) if titles else "Nessun suono nel mix"
+        self.track_lbl.setToolTip(" + ".join(titles))
         self._apply_elided_title()
-        self.track_lbl.setToolTip(self._title_full)
-        self._player.setSource(QUrl.fromLocalFile(str(Path(file_path).resolve())))
-        self.play_btn.setEnabled(True)
-        self.track_changed.emit(Path(file_path).stem)
-        # anche se lo stato non cambia (già fermo): i controlli di Windows
-        # devono sapere che c'è un brano pronto
-        self.state_changed.emit(self._player.playbackState())
-        return True
-
-    def load_and_play(self, file_path: str) -> None:
-        if self.load(file_path):
-            self._play()
-
-    def set_volume(self, value: int) -> None:
-        self.vol_slider.setValue(value)
-
-    def toggle_play(self) -> None:
-        if self._player.playbackState() == QMediaPlayer.PlayingState:
-            self._player.pause()
+        if not titles:
+            self.info_lbl.setText("Premi ▶ su un suono per aggiungerlo")
         else:
-            self._play()
-
-    def play(self) -> None:
-        if not self._player.source().isEmpty():
-            self._play()
-
-    def pause(self) -> None:
-        self._player.pause()
-
-    def stop(self) -> None:
-        self._player.stop()
-
-    def seek_relative(self, ms: int) -> None:
-        dur = self._player.duration()
-        if dur > 0:
-            self._player.setPosition(max(0, min(self._player.position() + ms, dur)))
-
-    def release(self, file_path: str) -> None:
-        """Scarica il brano se è file_path: finché il player lo tiene aperto,
-        Windows non lo lascia eliminare."""
-        src = self._player.source()
-        if not src.isLocalFile() or Path(src.toLocalFile()).resolve() != Path(file_path).resolve():
-            return
-        self._player.stop()
-        self._player.setSource(QUrl())
-        self._title_full = ""
-        self._apply_elided_title()
-        self.track_lbl.setToolTip("")
-        self.play_btn.setEnabled(False)
-        self.track_changed.emit("")
-
-    def set_loop(self, on: bool) -> None:
-        """Imposta la ripetizione senza emettere loop_changed."""
-        self.loop_btn.blockSignals(True)
-        self.loop_btn.setChecked(on)
-        self.loop_btn.blockSignals(False)
-        self._apply_loop(on)
-
-    # ---- internals ----
-
-    def _play(self) -> None:
-        # Volume a zero finché il player non entra in PlayingState: lì
-        # _on_state avvia la dissolvenza fino al valore dello slider.
-        if self._player.playbackState() != QMediaPlayer.PlayingState:
-            self._fade.stop()
-            self._audio.setVolume(0.0)
-        self._player.play()
-
-    def _on_fade_step(self, k: float) -> None:
-        self._audio.setVolume(self.vol_slider.value() / 100.0 * k)
-
-    def _on_loop_toggled(self, on: bool) -> None:
-        self._apply_loop(on)
-        self.loop_changed.emit(on)
-
-    def _apply_loop(self, on: bool) -> None:
-        self._player.setLoops(QMediaPlayer.Loops.Infinite if on else QMediaPlayer.Loops.Once)
-        self.loop_btn.setIcon(_repeat_icon(16, "#ff8a3d" if on else "#6e4d34"))
-        self.loop_btn.setToolTip("Ripetizione attiva" if on else "Ripetizione disattivata")
+            n = len(titles)
+            what = "1 suono" if n == 1 else f"{n} suoni"
+            self.info_lbl.setText(f"{what} · {'in riproduzione' if playing else 'in pausa'}")
 
     def _apply_elided_title(self) -> None:
         fm = self.track_lbl.fontMetrics()
         avail = max(60, self.track_lbl.width() - 6)
-        self.track_lbl.setText(fm.elidedText(self._title_full or "Nessun brano in riproduzione",
-                                             Qt.ElideMiddle, avail))
+        self.track_lbl.setText(fm.elidedText(self._title_full, Qt.ElideRight, avail))
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._apply_elided_title()
 
-    @Slot(int)
-    def _on_position(self, pos: int) -> None:
-        if not self._user_seeking:
-            self.pos_slider.setValue(pos)
-        self._update_time_label(pos, self._player.duration())
+    def _apply_loop_icon(self, on: bool) -> None:
+        self.loop_btn.setIcon(_repeat_icon(16, "#ff8a3d" if on else "#6e4d34"))
+        self.loop_btn.setToolTip("Ripetizione attiva" if on else "Ripetizione disattivata")
 
-    @Slot(int)
-    def _on_duration(self, dur: int) -> None:
-        self.pos_slider.setRange(0, max(0, dur))
-        self._update_time_label(self._player.position(), dur)
-
-    def _update_time_label(self, pos: int, dur: int) -> None:
-        self.time_lbl.setText(f"{_fmt_time(pos)} / {_fmt_time(dur)}")
-
-    @Slot(QMediaPlayer.PlaybackState)
-    def _on_state(self, state) -> None:
-        if state == QMediaPlayer.PlayingState:
-            self.play_btn.setIcon(_filled_pause_icon(18))
-            self._fade.start()
-        else:
-            self.play_btn.setIcon(_filled_play_icon(18))
-        self.state_changed.emit(state)
-
-    @Slot(QMediaPlayer.Error, str)
-    def _on_error(self, err, msg: str) -> None:
-        if err == QMediaPlayer.NoError:
-            return
-        self.track_lbl.setText(f"Errore player: {msg or err}")
-        self.track_lbl.setToolTip(msg or "")
-
-    def _on_seek_pressed(self) -> None:
-        self._user_seeking = True
-
-    def _on_seek_released(self) -> None:
-        self._player.setPosition(self.pos_slider.value())
-        self._user_seeking = False
-
-    def _on_seek_moved(self, value: int) -> None:
-        self._update_time_label(value, self._player.duration())
+    def _on_loop_toggled(self, on: bool) -> None:
+        self._apply_loop_icon(on)
+        self.mixer.set_loop(on)
 
     def _on_volume_changed(self, value: int) -> None:
-        self._fade.stop()
-        self._audio.setVolume(value / 100.0)
-        self._audio.setMuted(False)
+        self.vol_slider.setToolTip(f"Volume generale: {value}%")
+        if self.mixer.muted():
+            self.mixer.set_muted(False)
         self.vol_icon_btn.setIcon(_volume_icon(16, muted=(value == 0)))
-        self.volume_changed.emit(value)
+        self.mixer.set_master(value)
 
     def _toggle_mute(self) -> None:
-        self._audio.setMuted(not self._audio.isMuted())
-        self.vol_icon_btn.setIcon(_volume_icon(16, muted=self._audio.isMuted()))
-
-    def _follow_default_output(self) -> None:
-        default = QMediaDevices.defaultAudioOutput()
-        if not default.isNull() and default != self._audio.device():
-            print(f"[audio] uscita: {default.description()}", file=sys.stderr)
-            self._audio.setDevice(default)
+        self.mixer.set_muted(not self.mixer.muted())
+        self.vol_icon_btn.setIcon(_volume_icon(16, muted=self.mixer.muted()))
 
 
 # ============================ Popup principale ============================
 
 POPUP_W = 420
-POPUP_H_MIN = 260
+POPUP_H_MIN = 330
 POPUP_MARGIN = 12
+
+
+def _hyprland_reserved(screen) -> tuple[int, int, int, int] | None:
+    """Spazio riservato alle barre (sinistra, alto, destra, basso) secondo
+    Hyprland: con XWayland Qt vede tutto lo schermo come libero."""
+    if IS_WIN or not os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    try:
+        out = subprocess.run(["hyprctl", "monitors", "-j"], capture_output=True,
+                             text=True, timeout=1).stdout
+        monitors = json.loads(out)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    match = [m for m in monitors if m.get("name") == screen.name()]
+    if not match and len(monitors) == 1:
+        match = monitors
+    reserved = match[0].get("reserved") if match else None
+    if isinstance(reserved, list) and len(reserved) == 4:
+        return tuple(int(v) for v in reserved)
+    return None
 
 class PopupWindow(QWidget):
     closed = Signal()
@@ -1119,19 +1483,12 @@ class PopupWindow(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         inner.addWidget(self.scroll, 1)
 
-        # Player integrato
-        self.player = PlayerWidget()
-        self.player.set_loop(self.config.loop)
-        self.player.loop_changed.connect(self._on_loop_changed)
-        self.player.set_volume(self.config.volume)
-        self.player.volume_changed.connect(self._on_volume_changed)
-        inner.addWidget(self.player)
-
-        # Il volume si salva a slider fermo, non a ogni passo
-        self._save_timer = QTimer(self)
-        self._save_timer.setSingleShot(True)
-        self._save_timer.setInterval(1000)
-        self._save_timer.timeout.connect(self.config.save)
+        # Mixer: più file insieme; in fondo i controlli generali
+        self.mixer = Mixer(self.config, self)
+        self.mixer.track_state_changed.connect(self._sync_rows)
+        self.mixer.track_failed.connect(self._on_track_failed)
+        self.mixer_widget = MixerWidget(self.mixer)
+        inner.addWidget(self.mixer_widget)
 
         # Animazione
         self._anim = QPropertyAnimation(self, b"geometry")
@@ -1139,6 +1496,7 @@ class PopupWindow(QWidget):
         self._anim.setEasingCurve(QEasingCurve(QEasingCurve.OutCubic))
         self._anim.finished.connect(self._on_anim_finished)
         self._closing = False
+        self._at_top = False  # pannello in alto (barra in alto): scivola dall'alto
         # Chiusura automatica quando il pannello perde il focus (click fuori)
         self._dialog_open = False   # dialoghi del pannello: non lo chiudono
         self._auto_hidden_at = 0.0  # time.monotonic() dell'ultima chiusura automatica
@@ -1152,21 +1510,42 @@ class PopupWindow(QWidget):
         s = str(self.config.download_dir)
         return s if len(s) <= 44 else "…" + s[-42:]
 
-    def _target_geometry(self) -> QRect:
-        screen = QGuiApplication.screenAt(self.cursor().pos()) or QGuiApplication.primaryScreen()
+    def _screen(self):
+        return QGuiApplication.screenAt(self.cursor().pos()) or QGuiApplication.primaryScreen()
+
+    def _panel_area(self, screen) -> tuple[QRect, bool, bool]:
+        """(area libera dello schermo, pannello in alto?, pannello a sinistra?).
+        Con "auto" il pannello va dalla parte della barra di sistema, cioè
+        dove lo schermo ha più spazio riservato."""
+        geo = screen.geometry()
         avail = screen.availableGeometry()
-        # Altezza: base 360 (header + url + player) + 56 per riga (max 6 visibili,
+        reserved = _hyprland_reserved(screen)
+        if reserved:  # su Hyprland Qt non vede le barre: le chiediamo a lui
+            left, top, right, bottom = reserved
+            avail = geo.adjusted(left, top, -right, -bottom)
+        corner = self.config.panel_corner
+        if corner == "auto":
+            top_space = avail.top() - geo.top()
+            bottom_space = geo.bottom() - avail.bottom()
+            corner = "top-right" if top_space > bottom_space else "bottom-right"
+        return avail, corner.startswith("top"), corner.endswith("left")
+
+    def _target_geometry(self) -> QRect:
+        avail, at_top, at_left = self._panel_area(self._screen())
+        self._at_top = at_top
+        # Altezza: base 250 (header + url + mixer) + 72 per riga (max 6 visibili,
         # le altre via scroll). Al massimo l'85% dell'altezza schermo.
-        h = max(POPUP_H_MIN, 360 + 56 * min(len(self._rows), 6))
+        h = max(POPUP_H_MIN, 250 + 72 * min(len(self._rows), 6))
         h = min(h, int(avail.height() * 0.85))
-        x = avail.right() - POPUP_W - POPUP_MARGIN + 1
-        y = avail.bottom() - h - POPUP_MARGIN + 1
+        x = avail.left() + POPUP_MARGIN if at_left else avail.right() - POPUP_W - POPUP_MARGIN + 1
+        y = avail.top() + POPUP_MARGIN if at_top else avail.bottom() - h - POPUP_MARGIN + 1
         return QRect(x, y, POPUP_W, h)
 
     def _offscreen_geometry(self, target: QRect) -> QRect:
-        # parte fuori schermo in basso, slide-up
-        screen = QGuiApplication.screenAt(self.cursor().pos()) or QGuiApplication.primaryScreen()
-        return QRect(target.x(), screen.geometry().bottom() + 4, target.width(), target.height())
+        # parte fuori schermo dal lato della barra e scivola dentro
+        geo = self._screen().geometry()
+        y = geo.top() - target.height() - 4 if self._at_top else geo.bottom() + 4
+        return QRect(target.x(), y, target.width(), target.height())
 
     def _resize_animated(self) -> None:
         """Adatta l'altezza del pannello aperto al numero di righe."""
@@ -1276,18 +1655,43 @@ class PopupWindow(QWidget):
 
     # ----- azioni -----
 
-    def _on_loop_changed(self, on: bool) -> None:
-        self.config.loop = on
-        self.config.save()
+    def restore_mix(self) -> None:
+        """All'avvio ricarica il mix in pausa: Play o il tasto multimediale lo
+        fanno ripartire."""
+        self.mixer.restore(self.config.mix)
 
-    def _on_volume_changed(self, value: int) -> None:
-        self.config.volume = value
-        self._save_timer.start()
+    def _sync_row(self, row: DownloadRow) -> None:
+        if row.is_library:
+            row.set_play_state(self.mixer.state(row.key))
+            row.set_volume(self.mixer.volume(row.file_path))
 
-    def restore_last_track(self) -> None:
-        """All'avvio ricarica l'ultimo brano in pausa: Play o il tasto
-        multimediale lo fanno ripartire."""
-        self.player.load(self.config.last_track)
+    @Slot(str)
+    def _sync_rows(self, key: str) -> None:
+        for row in self._rows.values():
+            if row.is_library and row.key == key:
+                row.set_play_state(self.mixer.state(key))
+
+    @Slot(str, str)
+    def _on_track_failed(self, key: str, msg: str) -> None:
+        for row in self._rows.values():
+            if row.is_library and row.key == key:
+                row.show_error(f"Non riesco a riprodurlo: {msg}")
+
+    @Slot(str)
+    def _toggle_track(self, file_path: str) -> None:
+        if not file_path:
+            return
+        if not Path(file_path).exists():  # cancellato fuori da Cove
+            self.mixer.release(file_path)
+            self._refresh_library()
+            self._resize_animated()
+            return
+        self.mixer.toggle_track(file_path)
+
+    @Slot(str, int)
+    def _set_track_volume(self, file_path: str, value: int) -> None:
+        if file_path:
+            self.mixer.set_volume(file_path, value)
 
     def choose_folder(self) -> None:
         with self._dialog():
@@ -1386,17 +1790,16 @@ class PopupWindow(QWidget):
         row.deleteLater()
 
     def shutdown(self) -> None:
-        """All'uscita: termina i download ancora in corso e salva il volume
+        """All'uscita: termina i download ancora in corso e salva i volumi
         se il salvataggio era in attesa."""
         for dl in list(self._downloads.values()):
             dl.shutdown()
-        if self._save_timer.isActive():
-            self._save_timer.stop()
-            self.config.save()
+        self.mixer.shutdown()
 
     def _connect_row(self, row: DownloadRow) -> None:
         row.open_folder_requested.connect(self._open_folder)
-        row.play_requested.connect(self._play_file)
+        row.toggle_requested.connect(self._toggle_track)
+        row.volume_requested.connect(self._set_track_volume)
         row.delete_requested.connect(self._delete_file)
         row.cancel_requested.connect(self._cancel_download)
         row.dismiss_requested.connect(self._dismiss_row)
@@ -1418,30 +1821,24 @@ class PopupWindow(QWidget):
 
     @Slot(str)
     def _open_folder(self, file_path: str) -> None:
-        if not file_path:
-            return
-        # apre Esplora risorse selezionando il file
-        subprocess.Popen(["explorer", "/select,", str(Path(file_path))])
-
-    @Slot(str)
-    def _play_file(self, file_path: str) -> None:
-        if not file_path:
-            return
-        if not Path(file_path).exists():  # cancellato fuori da Cove
-            self._refresh_library()
-            self._resize_animated()
-            return
-        self.player.load_and_play(file_path)
-        self.config.last_track = file_path
-        self.config.save()
+        if file_path:  # il file manager, con il file selezionato
+            reveal_in_file_manager(Path(file_path))
 
     @Slot(str)
     def _delete_file(self, file_path: str) -> None:
         if not file_path:
             return
         path = Path(file_path)
-        box = QMessageBox(QMessageBox.Warning, "Elimina file",
-                          f"Eliminare definitivamente «{path.name}»?", parent=self)
+        # un suono incluso fuori dalla cartella di download (Linux: dentro
+        # l'AppImage, in sola lettura) non si cancella: si nasconde
+        hide = self._is_separate_builtin(path)
+        if hide:
+            text = (f"Togliere «{path.name}» dalla libreria?\n"
+                    "È un suono incluso in Cove: puoi riaverlo dal menu dell'icona, "
+                    "«Ripristina suoni inclusi».")
+        else:
+            text = f"Eliminare definitivamente «{path.name}»?"
+        box = QMessageBox(QMessageBox.Warning, "Elimina file", text, parent=self)
         box.setWindowFlag(Qt.WindowStaysOnTopHint)  # come il pannello
         delete_btn = box.addButton("Elimina", QMessageBox.DestructiveRole)
         box.setDefaultButton(box.addButton("Annulla", QMessageBox.RejectRole))
@@ -1449,28 +1846,46 @@ class PopupWindow(QWidget):
             box.exec()
         if box.clickedButton() is not delete_btn:
             return
-        key = str(path.resolve())
-        rows = [row for row in self._rows.values()
-                if row.file_path and str(Path(row.file_path).resolve()) == key]
-        self.player.release(file_path)
+        key = path_key(path)
+        rows = [row for row in self._rows.values() if row.is_library and row.key == key]
+        self.mixer.release(file_path)
         try:
-            path.unlink(missing_ok=True)
+            if hide:
+                self.config.hidden_builtins.append(path.name)
+                self.config.save()
+            else:
+                path.unlink(missing_ok=True)
         except OSError as e:
             for row in rows:
                 row.show_error(f"Impossibile eliminare: {e.strerror or e}")
             return
         for row in rows:  # rimuovi anche la riga
             self._remove_row(row)
-        if self.config.last_track and str(Path(self.config.last_track).resolve()) == key:
-            self.config.last_track = ""
-            self.config.save()
+        self.mixer.forget(file_path)
         self._resize_animated()
+
+    def _is_separate_builtin(self, path: Path) -> bool:
+        if not path_key(path).startswith("builtin:"):
+            return False
+        try:
+            return BUILTIN_DIR.resolve() != self.config.download_dir.resolve()
+        except OSError:
+            return True
+
+    def restore_builtins(self) -> None:
+        """Rimette in libreria i suoni inclusi nascosti."""
+        if self.config.hidden_builtins:
+            self.config.hidden_builtins.clear()
+            self.config.save()
+            self._refresh_library()
+            self._resize_animated()
 
     def _library_files(self) -> list[Path]:
         """File della libreria nell'ordine del pannello: quelli della cartella
         di download dal più recente, poi i suoni inclusi."""
         builtin = [BUILTIN_DIR / name for name in BUILTIN_SOUNDS if (BUILTIN_DIR / name).is_file()]
         skip = {p.resolve() for p in builtin}
+        builtin = [p for p in builtin if p.name not in self.config.hidden_builtins]
 
         def mtime(p: Path) -> float:
             try:
@@ -1493,19 +1908,20 @@ class PopupWindow(QWidget):
         falliti restano in cima."""
         current: dict[str, DownloadRow] = {}
         for row in [r for r in self._rows.values() if r.is_library]:
-            key = str(Path(row.file_path).resolve())
+            key = row.key
             if key in current:  # stesso file scaricato di nuovo: basta una riga
                 self._remove_row(row)
             else:
                 current[key] = row
         ordered = []
         for p in self._library_files():
-            row = current.pop(str(p.resolve()), None)
+            row = current.pop(path_key(p), None)
             if row is None:
                 row = DownloadRow(self._next_row_id, existing_file=str(p))
                 self._next_row_id += 1
                 self._connect_row(row)
                 self._rows[row.row_id] = row
+            self._sync_row(row)
             ordered.append(row)
         for row in current.values():
             self._remove_row(row)
@@ -1525,21 +1941,26 @@ class PopupWindow(QWidget):
 
 # ============================ Tasti multimediali ============================
 
-# I tasti multimediali di tastiere e cuffie passano dai controlli multimediali
-# di Windows (SMTC): Windows li manda alla sessione che sta suonando, quindi
-# Cove non li toglie alle altre app, e compare nel riquadro multimediale di
-# Windows con il titolo del brano. Il MediaPlayer WinRT non riproduce nulla:
+# Windows: i tasti multimediali di tastiere e cuffie passano dai controlli
+# multimediali di Windows (SMTC). Windows li manda alla sessione che sta
+# suonando, quindi Cove non li toglie alle altre app, e compare nel riquadro
+# multimediale con il titolo del mix. Il MediaPlayer WinRT non riproduce nulla:
 # serve solo a ottenere un SMTC per un'app desktop.
+# Linux: lo stesso con MPRIS su D-Bus (mpris.py), che usano i tasti
+# multimediali, playerctl e i widget media di GNOME, KDE e delle barre.
+#
+# Tutti e due espongono gli stessi segnali (play, pause, stop, toggle,
+# raise_) e gli stessi slot (set_track, set_state, close).
 
-class MediaControls(QObject):
+class WindowsMediaControls(QObject):
     """SMTC di Windows. I pulsanti arrivano su un thread WinRT: i segnali Qt
     li portano nel thread principale."""
 
     play = Signal()
     pause = Signal()
     stop = Signal()
-    next = Signal()
-    previous = Signal()
+    toggle = Signal()   # non usato da SMTC, che manda Play o Pause
+    raise_ = Signal()   # idem
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
@@ -1551,10 +1972,10 @@ class MediaControls(QObject):
         self._mp.command_manager.is_enabled = False
         smtc = self._mp.system_media_transport_controls
         smtc.is_play_enabled = smtc.is_pause_enabled = smtc.is_stop_enabled = True
-        smtc.is_next_enabled = smtc.is_previous_enabled = True
+        # un mix non ha brano successivo o precedente
+        smtc.is_next_enabled = smtc.is_previous_enabled = False
         smtc.display_updater.type = MediaPlaybackType.MUSIC
-        self._buttons = {Button.PLAY: self.play, Button.PAUSE: self.pause, Button.STOP: self.stop,
-                         Button.NEXT: self.next, Button.PREVIOUS: self.previous}
+        self._buttons = {Button.PLAY: self.play, Button.PAUSE: self.pause, Button.STOP: self.stop}
         self._token = smtc.add_button_pressed(self._on_button)
         self._smtc = smtc
 
@@ -1565,7 +1986,7 @@ class MediaControls(QObject):
 
     @Slot(str)
     def set_track(self, title: str) -> None:
-        # attivo solo con un brano caricato: senza, Windows mostrerebbe una
+        # attivo solo con qualcosa nel mix: senza, Windows mostrerebbe una
         # sessione vuota
         self._smtc.is_enabled = bool(title)
         if not title:
@@ -1588,12 +2009,20 @@ class MediaControls(QObject):
         self._smtc.is_enabled = False
 
 
+def make_media_controls(parent: QObject):
+    if IS_WIN:
+        return WindowsMediaControls(parent)
+    from mpris import MprisControls  # accanto ad app.py
+    return MprisControls(parent)
+
+
 # ============================ Istanza singola ============================
 
 class InstanceGuard(QObject):
-    """Una sola Cove per sessione. Il mutex con nome dice se ce n'è già una
-    (lo controlla anche Setup: AppMutex in cove.iss); la pipe locale serve
-    alla seconda istanza per chiedere alla prima di aprire il pannello."""
+    """Una sola Cove per sessione. Su Windows lo dice un mutex con nome (lo
+    controlla anche Setup: AppMutex in cove.iss), su Linux un file di lock; la
+    pipe locale serve alla seconda istanza per chiedere alla prima di aprire il
+    pannello."""
 
     MUTEX = "CoveAppMutex"
     ERROR_ALREADY_EXISTS = 183
@@ -1602,19 +2031,28 @@ class InstanceGuard(QObject):
 
     def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
-        self._pipe = f"Cove-{os.environ.get('USERNAME', 'user')}"
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
-        kernel32.CreateMutexW.restype = wintypes.HANDLE
-        # handle mai chiuso: il mutex vive quanto il processo
-        self._mutex = kernel32.CreateMutexW(None, False, self.MUTEX)
-        self.is_primary = not (self._mutex and ctypes.get_last_error() == self.ERROR_ALREADY_EXISTS)
+        user = os.environ.get("USERNAME") or os.environ.get("USER") or "user"
+        self._pipe = f"Cove-{user}"
         self._server: QLocalServer | None = None
+        if IS_WIN:
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wintypes.BOOL, wintypes.LPCWSTR]
+            kernel32.CreateMutexW.restype = wintypes.HANDLE
+            # handle mai chiuso: il mutex vive quanto il processo
+            self._mutex = kernel32.CreateMutexW(None, False, self.MUTEX)
+            self.is_primary = not (self._mutex and ctypes.get_last_error() == self.ERROR_ALREADY_EXISTS)
+        else:
+            # QLockFile riconosce da sé un lock rimasto da un processo morto
+            self._lock = QLockFile(str(DATA_DIR / "cove.lock"))
+            self.is_primary = self._lock.tryLock(0)
 
     def listen(self) -> None:
         self._server = QLocalServer(self)
         self._server.setSocketOptions(QLocalServer.UserAccessOption)
         self._server.newConnection.connect(self._on_connection)
+        # su Linux il socket di una Cove terminata male resterebbe in /tmp
+        QLocalServer.removeServer(self._pipe)
         if not self._server.listen(self._pipe):
             print(f"[istanza] pipe non disponibile: {self._server.errorString()}", file=sys.stderr)
 
@@ -1633,19 +2071,73 @@ class InstanceGuard(QObject):
             sock.disconnectFromServer()
 
 
-# ============================ Identità di Windows ============================
+# ============================ Identità nel sistema ============================
 
 APP_ID = "Cove"  # AppUserModelID: lo stesso è sui collegamenti creati da cove.iss
+DESKTOP_ID = "cove"  # nome del file .desktop su Linux (app_id per Wayland, MPRIS)
 
 
 def set_app_id() -> None:
-    """Senza un AppUserModelID Windows attribuisce Cove a Python (il processo è
-    pythonw.exe). Con l'ID, e il collegamento del menu Start che ha lo stesso,
-    riquadro multimediale e notifiche mostrano "Cove" con la sua icona. Va
-    chiamata prima di mostrare qualsiasi finestra."""
-    shell32 = ctypes.WinDLL("shell32")
-    shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
-    shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    """Windows: senza un AppUserModelID Windows attribuisce Cove a Python (il
+    processo è pythonw.exe). Con l'ID, e il collegamento del menu Start che ha
+    lo stesso, riquadro multimediale e notifiche mostrano "Cove" con la sua
+    icona. Linux: il nome del file .desktop. Va chiamata prima di mostrare
+    qualsiasi finestra."""
+    if IS_WIN:
+        from ctypes import wintypes
+        shell32 = ctypes.WinDLL("shell32")
+        shell32.SetCurrentProcessExplicitAppUserModelID.argtypes = [wintypes.LPCWSTR]
+        shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    else:
+        QGuiApplication.setDesktopFileName(DESKTOP_ID)
+
+
+# ============================ Avvio all'accesso (Linux) ============================
+
+# Su Windows se ne occupa l'installer (collegamento in Esecuzione automatica).
+# Su Linux una voce in ~/.config/autostart, lo standard XDG che GNOME, KDE,
+# XFCE e uwsm seguono; i compositor senza sessione completa (Hyprland, Sway…)
+# vogliono invece un exec-once nella loro configurazione.
+
+AUTOSTART_FILE = (Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+                  / "autostart" / f"{DESKTOP_ID}.desktop")
+
+
+def _desktop_quote(arg: str) -> str:
+    """Argomento per la riga Exec di un file .desktop (tra virgolette doppie)."""
+    for ch in ("\\", '"', "`", "$"):
+        arg = arg.replace(ch, "\\" + ch)
+    return f'"{arg}"'
+
+
+def launch_command() -> list[str]:
+    """Il comando che avvia questa Cove: l'AppImage se gira da lì (APPIMAGE la
+    imposta il runtime dell'AppImage), altrimenti python app.py."""
+    appimage = os.environ.get("APPIMAGE")
+    if appimage:
+        return [appimage]
+    return [sys.executable, str(APP_DIR / "app.py")]
+
+
+def autostart_enabled() -> bool:
+    return AUTOSTART_FILE.exists()
+
+
+def set_autostart(on: bool) -> None:
+    if not on:
+        AUTOSTART_FILE.unlink(missing_ok=True)
+        return
+    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART_FILE.write_text(
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Cove\n"
+        "Comment=Audio di sottofondo nel system tray\n"
+        f"Exec={' '.join(_desktop_quote(a) for a in launch_command())}\n"
+        "Terminal=false\n"
+        "X-GNOME-Autostart-enabled=true\n",
+        encoding="utf-8",
+    )
 
 
 # ============================ Main ============================
@@ -1656,9 +2148,15 @@ def main() -> int:
     app = QApplication(sys.argv)
     app.setApplicationName("Cove")
     app.setOrganizationName("Cove")
+    print(f"[qt] piattaforma {app.platformName()}", file=sys.stderr)
 
     if not QSystemTrayIcon.isSystemTrayAvailable():
         print("System tray non disponibile su questo sistema.", file=sys.stderr)
+        QMessageBox.critical(
+            None, "Cove",
+            "Non trovo un'area di notifica (system tray): Cove vive lì.\n\n"
+            "Su GNOME serve l'estensione «AppIndicator and KStatusNotifierItem Support»; "
+            "con Hyprland, Sway e simili una barra con il tray (Waybar, Noctalia…).")
         return 1
 
     guard = InstanceGuard(app)
@@ -1673,6 +2171,7 @@ def main() -> int:
 
     popup = PopupWindow(config)
     guard.show_requested.connect(popup.reveal)
+    mixer = popup.mixer
 
     tray = QSystemTrayIcon(icon)
     tray.setToolTip("Cove — click per aprire")
@@ -1683,12 +2182,37 @@ def main() -> int:
     act_open.triggered.connect(popup.reveal)
     menu.addAction(act_open)
 
+    act_play = QAction("Riproduci il mix", menu)
+    act_play.triggered.connect(mixer.toggle_all)
+    menu.addAction(act_play)
+
     act_folder = QAction("Apri cartella download", menu)
     def open_dl_folder():
         config.download_dir.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen(["explorer", str(config.download_dir)])
+        reveal_in_file_manager(config.download_dir)
     act_folder.triggered.connect(open_dl_folder)
     menu.addAction(act_folder)
+
+    act_builtins = QAction("Ripristina suoni inclusi", menu)
+    act_builtins.triggered.connect(popup.restore_builtins)
+    menu.addAction(act_builtins)
+    menu.aboutToShow.connect(lambda: act_builtins.setVisible(bool(config.hidden_builtins)))
+
+    if not IS_WIN:
+        act_autostart = QAction("Avvia all'accesso", menu)
+        act_autostart.setCheckable(True)
+        act_autostart.setChecked(autostart_enabled())
+        if autostart_enabled():
+            set_autostart(True)  # l'AppImage può essere stata spostata
+        def on_autostart(on: bool) -> None:
+            try:
+                set_autostart(on)
+            except OSError as e:
+                tray.showMessage("Avvio all'accesso", f"Non riesco a cambiarlo: {e}",
+                                 QSystemTrayIcon.Warning, 5000)
+            act_autostart.setChecked(autostart_enabled())
+        act_autostart.toggled.connect(on_autostart)
+        menu.addAction(act_autostart)
 
     menu.addSeparator()
     act_quit = QAction("Esci", menu)
@@ -1702,6 +2226,14 @@ def main() -> int:
         if reason == QSystemTrayIcon.Trigger:
             popup.toggle()
     tray.activated.connect(on_activated)
+
+    def on_mix_changed() -> None:
+        titles = mixer.titles()
+        act_play.setEnabled(bool(titles))
+        act_play.setText("Metti in pausa il mix" if mixer.is_playing() else "Riproduci il mix")
+        tray.setToolTip("Cove — " + " + ".join(titles) if titles else "Cove — click per aprire")
+    mixer.changed.connect(on_mix_changed)
+    on_mix_changed()
 
     # yt-dlp aggiornato da PyPI: all'avvio, ogni 6 ore (il controllo vero parte
     # solo se l'ultimo ha più di un giorno) e subito dopo un download fallito.
@@ -1721,27 +2253,29 @@ def main() -> int:
     update_timer.start(6 * 3600 * 1000)
     app.aboutToQuit.connect(popup.shutdown)
 
-    # Tasti multimediali di tastiere e cuffie, tramite i controlli di Windows
-    player = popup.player
+    # Tasti multimediali di tastiere e cuffie, tramite i controlli del sistema
     try:
-        controls = MediaControls(app)
-    except Exception as e:  # pacchetti winrt assenti o SMTC non disponibile
-        print(f"[smtc] tasti multimediali non disponibili: {type(e).__name__}: {e}", file=sys.stderr)
+        controls = make_media_controls(app)
+    except Exception as e:  # pacchetti assenti, SMTC o D-Bus non disponibili
+        print(f"[media] tasti multimediali non disponibili: {type(e).__name__}: {e}",
+              file=sys.stderr)
     else:
-        controls.play.connect(player.play)
-        controls.pause.connect(player.pause)
-        controls.stop.connect(player.stop)
-        # Niente coda al momento: avanti/indietro = ±10 s
-        controls.next.connect(lambda: player.seek_relative(10000))
-        controls.previous.connect(lambda: player.seek_relative(-10000))
-        player.track_changed.connect(controls.set_track)
-        player.state_changed.connect(controls.set_state)
+        controls.play.connect(mixer.play_all)
+        controls.pause.connect(mixer.pause_all)
+        controls.stop.connect(mixer.pause_all)  # Stop ferma il mix ma lo tiene
+        controls.toggle.connect(mixer.toggle_all)
+        controls.raise_.connect(popup.reveal)
+
+        def update_controls() -> None:
+            controls.set_track(" + ".join(mixer.titles()))
+            controls.set_state(mixer.playback_state())
+        mixer.changed.connect(update_controls)
         app.aboutToQuit.connect(controls.close)
-    # dopo i controlli di Windows, così il brano ripreso arriva anche a loro
-    popup.restore_last_track()
+    # dopo i controlli del sistema, così il mix ripreso arriva anche a loro
+    popup.restore_mix()
 
     tray.show()
-    if not config.welcomed:  # solo al primo avvio, non a ogni accesso a Windows
+    if not config.welcomed:  # solo al primo avvio, non a ogni accesso
         tray.showMessage(
             "Cove attivo",
             "Click sull'icona per aprire il pannello.",
