@@ -1315,6 +1315,7 @@ class MixStrip(QWidget):
         self.title_lbl.setToolTip(Path(self.path).name)
         self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title_lbl.setMinimumWidth(0)
+        self.title_lbl.installEventFilter(self)  # vedi eventFilter
         top.addWidget(self.title_lbl, 1)
         self.time_lbl = QLabel()
         self.time_lbl.setObjectName("info")
@@ -1372,11 +1373,15 @@ class MixStrip(QWidget):
         self.seek.blockSignals(False)
         self.time_lbl.setText(f"{_fmt_time(pos)} / {_fmt_time(dur)}" if dur else "")
 
-    def resizeEvent(self, event) -> None:  # noqa: N802
-        super().resizeEvent(event)
-        fm = self.title_lbl.fontMetrics()
-        self.title_lbl.setText(fm.elidedText(self._title_full, Qt.ElideRight,
-                                             max(40, self.title_lbl.width() - 4)))
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        # Il titolo si accorcia sulla larghezza della sua etichetta, che cambia
+        # anche senza che cambi la striscia: quando compaiono i tempi, a file
+        # caricato, e quando cambiano di lunghezza
+        if obj is self.title_lbl and event.type() == QEvent.Resize:
+            fm = self.title_lbl.fontMetrics()
+            self.title_lbl.setText(fm.elidedText(self._title_full, Qt.ElideRight,
+                                                 max(40, self.title_lbl.width() - 4)))
+        return super().eventFilter(obj, event)
 
 
 class MixerWidget(QFrame):
