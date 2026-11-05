@@ -174,8 +174,8 @@ class Config:
     # angolo del pannello: "auto" lo mette dalla parte della barra di sistema
     panel_corner: str = "auto"
     welcomed: bool = False  # notifica "Cove attivo" già mostrata (solo al primo avvio)
-    # suoni inclusi tolti dalla libreria (nomi file): se stanno fuori dalla
-    # cartella di download (Linux, AppImage in sola lettura) si nascondono
+    # suoni inclusi tolti dalla libreria (nomi file): non si cancellano, si
+    # nascondono, e «Ripristina suoni inclusi» li rimette
     hidden_builtins: list[str] = field(default_factory=list)
 
     @classmethod
@@ -2097,9 +2097,10 @@ class PopupWindow(QWidget):
         if not file_path:
             return
         path = Path(file_path)
-        # un suono incluso fuori dalla cartella di download (Linux: dentro
-        # l'AppImage, in sola lettura) non si cancella: si nasconde
-        hide = self._is_separate_builtin(path)
+        # un suono incluso non si cancella: si nasconde, e «Ripristina suoni
+        # inclusi» lo rimette (su Linux sta nell'AppImage, in sola lettura; su
+        # Windows nella cartella dell'app, che è anche quella dei download)
+        hide = self._is_builtin_sound(path)
         if hide:
             text = (f"Togliere «{path.name}» dalla libreria?\n"
                     "È un suono incluso in Cove: puoi riaverlo dal menu dell'icona, "
@@ -2132,13 +2133,11 @@ class PopupWindow(QWidget):
         self.mixer.forget(file_path)
         self._resize_animated()
 
-    def _is_separate_builtin(self, path: Path) -> bool:
-        if not path_key(path).startswith("builtin:"):
-            return False
-        try:
-            return BUILTIN_DIR.resolve() != self.config.download_dir.resolve()
-        except OSError:
-            return True
+    @staticmethod
+    def _is_builtin_sound(path: Path) -> bool:
+        # su Windows nella cartella audio dell'app ci sono anche i download:
+        # conta il nome, non solo la cartella
+        return path.name in BUILTIN_SOUNDS and path_key(path) == BUILTIN_PREFIX + path.name
 
     def restore_builtins(self) -> None:
         """Rimette in libreria i suoni inclusi nascosti."""
