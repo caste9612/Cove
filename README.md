@@ -15,7 +15,7 @@ interruptions. Cove downloads the audio of a YouTube link once, at its original 
 small panel in the system tray, also with the media keys. Several sounds can play together, each with its own
 volume: rain over a drone, white noise under music.
 
-<p align="center"><img src="docs/screenshots/panel.webp" width="420" alt="Cove's panel with four sounds in the library and the mini player playing one of them" /></p>
+<p align="center"><img src="docs/screenshots/panel.webp" width="420" alt="Cove's panel: the library of built-in sounds and, at the bottom, a mix of rain, drone and white noise playing, each with its progress and volume" /></p>
 
 ## Download
 
