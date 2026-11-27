@@ -102,7 +102,9 @@ from PySide6.QtGui import (
     QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter,
     QPainterPath, QPen, QPixmap, QPolygonF,
 )
-from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
+from PySide6.QtMultimedia import (
+    QAudioBufferOutput, QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer,
+)
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
     QApplication, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
@@ -178,10 +180,11 @@ class Config:
     # suoni inclusi tolti dalla libreria (nomi file): non si cancellano, si
     # nascondono, e «Ripristina suoni inclusi» li rimette
     hidden_builtins: list[str] = field(default_factory=list)
-    # versione 3D dei suoni: path_key → scena (theta, dist, width, elev, room,
-    # behind) e file preparato in SPATIAL_DIR (file, offset_ms)
+    # 3D in cuffia: path_key → scena del suono (theta, dist, width, elev,
+    # behind, moving); l'ambiente è uno per tutta la scena
     spatial: dict[str, dict] = field(default_factory=dict)
-    spatial_on: bool = True   # False: tutto il mix con gli originali, per confrontare
+    spatial_room: str = "nessuno"
+    spatial_on: bool = True   # False: tutto il mix senza 3D, per confrontare
 
     @classmethod
     def load(cls) -> "Config":
@@ -205,6 +208,7 @@ class Config:
                                      if n in BUILTIN_SOUNDS],
                     spatial={str(k): v for k, v in (data.get("spatial") or {}).items()
                              if isinstance(v, dict)},
+                    spatial_room=str(data.get("spatial_room", "nessuno")),
                     spatial_on=bool(data.get("spatial_on", True)),
                 )
             except Exception:
@@ -216,7 +220,8 @@ class Config:
                 "volume": self.volume, "mix": self.mix, "track_volumes": self.track_volumes,
                 "panel_corner": self.panel_corner, "welcomed": self.welcomed,
                 "hidden_builtins": self.hidden_builtins,
-                "spatial": self.spatial, "spatial_on": self.spatial_on}
+                "spatial": self.spatial, "spatial_room": self.spatial_room,
+                "spatial_on": self.spatial_on}
         try:
             CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False),
                                    encoding="utf-8")
@@ -672,20 +677,17 @@ class Download(QObject):
             self.finished.emit(self.row_id, "", False, "impossibile avviare yt-dlp")
 
 
-# ============================ Versione 3D ============================
+# ============================ 3D in cuffia ============================
 
-# spatial.py prepara da un suono un file nuovo, binaurale: in cuffia arriva da
-# una direzione, da una distanza e dentro un ambiente. Gira in un processo
-# figlio, uno alla volta e a priorità bassa, perché un file di ore richiede
-# minuti. I file pronti stanno in SPATIAL_DIR e l'originale non si tocca: il
-# mix suona la versione 3D al suo posto finché config.spatial_on è acceso.
+# Un suono in 3D non esce dalla sua uscita audio: il suo player passa l'audio
+# decodificato (QAudioBufferOutput) a LiveEngine, che con spatial.py lo mette
+# nel punto scelto intorno a chi ascolta e manda la somma di tutti i suoni in
+# 3D a un'unica uscita. Il player resta quello di sempre: avanzamento,
+# spostamenti e ripetizione funzionano come prima. spatial.py usa numpy e si
+# carica solo al primo suono in 3D.
 
-SPATIAL_DIR = DATA_DIR / "3d"
-SPATIAL_SCRIPT = APP_DIR / "spatial.py"
-_SPATIAL_PROGRESS = "COVE-3D|"
-_SPATIAL_DONE = "COVE-3D-DONE|"
 SPATIAL_ROOMS = (   # id per spatial.py, nome, cosa si sente
-    ("nessuno", "Nessuno", "Solo il suono, senza echi."),
+    ("nessuno", "Nessuno", "Solo i suoni, senza echi."),
     ("stanza", "Stanza", "Una stanza piccola: riflessioni corte e vicine."),
     ("baita", "Baita", "Pareti di legno: un'eco calda e breve."),
     ("sala", "Sala", "Uno spazio grande e alto: l'eco dura quasi tre secondi."),
@@ -694,10 +696,24 @@ SPATIAL_ROOMS = (   # id per spatial.py, nome, cosa si sente
 SPATIAL_HEIGHTS = ((-30, "Sotto"), (0, "Alla pari"), (30, "Sopra"))
 SCENE_COLORS = ("#ff8a3d", "#72b4ff", "#f0cf6a", "#b8a0ff", "#8ad3c7", "#a3d67e", "#ff92b9")
 
+LIVE_RATE = 48000
+LIVE_BLOCK = 2048         # campioni: un blocco di calcolo ogni 43 ms
+LIVE_BUFFER_S = 0.15      # audio pronto nell'uscita: margine contro i ritardi del pannello
+LIVE_IDLE_S = 5           # tanto tempo senza suoni in 3D: uscita e calcolo si fermano
+ORBIT_DEG_S = 8.0         # «In movimento»: un giro intorno alla testa in 45 s
+
+
+def live_format() -> QAudioFormat:
+    fmt = QAudioFormat()
+    fmt.setSampleRate(LIVE_RATE)
+    fmt.setChannelCount(2)
+    fmt.setSampleFormat(QAudioFormat.Float)
+    return fmt
+
 
 def scene_of(d: dict) -> dict:
-    """Solo i campi della scena, con i tipi giusti e nei limiti di spatial.py,
-    arrotondati: due scene uguali a occhio sono uguali anche qui."""
+    """Solo i campi della scena di un suono, con i tipi giusti e nei limiti di
+    spatial.py, arrotondati: due scene uguali a occhio sono uguali anche qui."""
     def num(name: str, default: float, lo: float, hi: float) -> float:
         try:
             v = float(d.get(name, default))
@@ -705,18 +721,13 @@ def scene_of(d: dict) -> dict:
             v = default
         return min(hi, max(lo, v))
     theta = (num("theta", 0, -720, 720) + 180) % 360 - 180
-    room = d.get("room")
     return {"theta": int(round(theta)), "dist": round(num("dist", 2, 0.5, 5), 1),
             "width": round(num("width", 0.25, 0, 1), 2), "elev": int(num("elev", 0, -45, 75)),
-            "room": room if room in {r[0] for r in SPATIAL_ROOMS} else "nessuno",
-            "behind": bool(d.get("behind", False))}
+            "behind": bool(d.get("behind", False)), "moving": bool(d.get("moving", False))}
 
 
-def default_scene(index: int, room: str = "nessuno") -> dict:
-    """Dove mettere un suono che non è ancora in 3D: ognuno in un posto suo."""
-    thetas = (-35, 35, 0, -110, 110, 180)
-    return scene_of({"theta": thetas[index % len(thetas)], "dist": 2.0, "width": 0.25,
-                     "room": room})
+def default_scene(theta: int = -35) -> dict:
+    return scene_of({"theta": theta, "dist": 2.0, "width": 0.25})
 
 
 def direction_text(theta: float) -> str:
@@ -743,282 +754,175 @@ def scene_text(sc: dict) -> str:
     return f"{where} · {sc['dist']:.1f} m".replace(".", ",")
 
 
-def eta_text(seconds: float) -> str:
-    if seconds < 0:
-        return ""
-    if seconds < 60:
-        return "meno di un minuto"
-    m = round(seconds / 60)
-    return "circa 1 minuto" if m == 1 else f"circa {m} minuti"
+class LiveEngine(QObject):
+    """Il 3D in diretta: riceve l'audio dei suoni in 3D, lo filtra con
+    spatial.LiveMix e lo suona su un'unica uscita, a blocchi da 43 ms nel
+    thread principale. L'uscita tiene 0,15 s di margine, che è
+    anche il ritardo con cui si sente uno spostamento."""
 
+    _tail_ready = Signal(str, object)   # ambiente, coda (fatta in un thread)
 
-class SpatialJobs(QObject):
-    """Le versioni 3D dei suoni: scene salvate, file pronti e la coda dei file
-    da preparare."""
-
-    progress = Signal(str, float, float)   # key, percentuale, secondi che mancano (-1 non si sa)
-    finished = Signal(str, bool, str)      # key, riuscito, errore ("" se interrotto)
-    changed = Signal(str)                  # key: il file da suonare è cambiato
-    queue_changed = Signal()               # coda o lavoro in corso cambiati
-
-    def __init__(self, config: Config, parent: QObject | None = None):
+    def __init__(self, parent: QObject | None = None):
         super().__init__(parent)
-        self.config = config
-        self._queue: list[tuple[str, str, dict]] = []   # key, originale, scena
-        self._proc: QProcess | None = None
-        self._job: dict | None = None
-        self._errors: dict[str, str] = {}
-        self._closing = False
-        self._cleanup()
+        self._sp = None            # modulo spatial, caricato al primo suono in 3D
+        self._np = None
+        self._mix = None           # spatial.LiveMix
+        self.error = ""            # perché il 3D non è disponibile
+        self._room = "nessuno"
+        self._tails: dict[str, object] = {}   # ambiente → coda pronta
+        self._tail_busy: set[str] = set()
+        self._sink: QAudioSink | None = None
+        self._io = None
+        self._device_id = b""
+        self._idle = 0             # campioni scritti senza suoni in 3D
+        self._timer = QTimer(self)
+        self._timer.setInterval(10)
+        self._timer.timeout.connect(self._tick)
+        self._tail_ready.connect(self._on_tail_ready)
+        # come i player: l'uscita segue il dispositivo predefinito del sistema
+        self._devices = QMediaDevices(self)
+        self._devices.audioOutputsChanged.connect(self._follow_default_output)
 
-    # ---- stato ----
+    # ---- suoni ----
 
-    def scene(self, key: str) -> dict | None:
-        """La scena della versione 3D (pronta o in preparazione la prima volta)."""
-        entry = self.config.spatial.get(key)
-        return scene_of(entry) if entry else None
+    def attach(self, key: str, scene: dict) -> bool:
+        """Porta il suono key nel 3D; False se il 3D non è disponibile."""
+        if not self._load():
+            return False
+        self._mix.add(key, self._scene(scene))
+        self._start()
+        return True
 
-    def wanted_scene(self, key: str) -> dict | None:
-        """La scena chiesta per ultima: in coda, in preparazione o già pronta."""
-        for k, _path, sc in reversed(self._queue):
-            if k == key:
-                return sc
-        if self._job and self._job["key"] == key:
-            return self._job["scene"]
-        return self.scene(key)
+    def detach(self, key: str) -> None:
+        if self._mix is not None:
+            self._mix.remove(key)
 
-    def ready_file(self, key: str) -> Path | None:
-        name = (self.config.spatial.get(key) or {}).get("file")
-        if name and (SPATIAL_DIR / name).is_file():
-            return SPATIAL_DIR / name
-        return None
+    def set_scene(self, key: str, scene: dict) -> None:
+        if self._mix is not None:
+            self._mix.set_scene(key, self._scene(scene))
 
-    def source(self, key: str) -> tuple[str, int]:
-        """Il file da suonare al posto dell'originale ("" = l'originale) e di
-        quanti ms è spostato rispetto a lui."""
-        path = self.ready_file(key) if self.config.spatial_on else None
-        if not path:
-            return "", 0
-        return str(path), int(self.config.spatial[key].get("offset_ms", 0))
+    def set_gain(self, key: str, gain: float) -> None:
+        if self._mix is not None:
+            self._mix.set_gain(key, gain)
 
-    def any_ready(self) -> bool:
-        return any(self.ready_file(k) for k in self.config.spatial)
-
-    def state(self, key: str) -> str:
-        """"running", "queued", "ready" o "none"."""
-        if self._job and self._job["key"] == key:
-            return "running"
-        if any(k == key for k, _p, _s in self._queue):
-            return "queued"
-        return "ready" if self.ready_file(key) else "none"
-
-    def running(self) -> tuple[str, float, float]:
-        """(key, percentuale, secondi che mancano) del file in preparazione."""
-        if not self._job:
-            return "", 0.0, -1.0
-        return self._job["key"], self._job["pct"], self._job["eta"]
-
-    def error(self, key: str) -> str:
-        return self._errors.get(key, "")
-
-    def common_room(self) -> str:
-        """L'ambiente usato più spesso: quello proposto ai suoni nuovi."""
-        rooms = [scene_of(e)["room"] for e in self.config.spatial.values()]
-        return max(set(rooms), key=rooms.count) if rooms else "nessuno"
-
-    # ---- comandi ----
-
-    def request(self, key: str, path: str, scene: dict) -> None:
-        """Prepara (o rifà) la versione 3D di path con questa scena."""
-        self._errors.pop(key, None)
-        self._queue = [q for q in self._queue if q[0] != key]
-        if self._job and self._job["key"] == key:
-            self._kill()   # finito il processo parte quello nuovo
-        self._queue.append((key, path, scene_of(scene)))
-        self.queue_changed.emit()
-        self._next()
-
-    def cancel_running(self) -> None:
-        self._kill()
-
-    def remove(self, key: str) -> None:
-        """Torna all'originale: via scena, file e preparazioni di questo suono."""
-        self._queue = [q for q in self._queue if q[0] != key]
-        if self._job and self._job["key"] == key:
-            self._kill()
-        self._errors.pop(key, None)
-        entry = self.config.spatial.pop(key, None)
-        if entry is not None:
-            self.config.save()
-            self.changed.emit(key)   # prima il mix lascia il file, poi si cancella
-            if entry.get("file"):
-                self._delete_later(SPATIAL_DIR / entry["file"])
-        self.queue_changed.emit()
-
-    def set_enabled(self, on: bool) -> None:
-        """Tutto il mix in 3D o tutto con gli originali (per confrontare)."""
-        if on == self.config.spatial_on:
+    def push(self, key: str, buf) -> None:
+        """L'audio che il player di key ha appena suonato (QAudioBuffer)."""
+        if self._mix is None or key not in self._mix.sources:
             return
-        self.config.spatial_on = on
-        self.config.save()
-        for key in list(self.config.spatial):
-            self.changed.emit(key)
+        fmt = buf.format()
+        if (fmt.sampleRate() != LIVE_RATE or fmt.channelCount() != 2
+                or fmt.sampleFormat() != QAudioFormat.Float):
+            return
+        np = self._np
+        self._mix.push(key, np.frombuffer(buf.constData(), dtype=np.float32).reshape(-1, 2).copy())
+
+    def set_room(self, room: str) -> None:
+        """L'ambiente di tutta la scena. La coda di una stanza nuova si prepara
+        in un thread (fino a 0,2 s) e si sente appena pronta."""
+        self._room = room
+        if self._mix is None:
+            return
+        if room in self._tails or room == "nessuno":
+            self._mix.set_room(room, self._tails.get(room))
+        else:
+            self._prepare_tail(room)
 
     def shutdown(self) -> None:
-        """All'uscita: niente processi orfani né file a metà."""
-        self._closing = True
-        self._queue.clear()
-        if self._proc and self._proc.state() != QProcess.NotRunning:
-            self._kill()
-            self._proc.waitForFinished(3000)
+        self._timer.stop()
+        self._close_sink()
 
     # ---- internals ----
 
-    def _cleanup(self) -> None:
-        """All'avvio: via le scene dei file cancellati fuori da Cove (se la loro
-        cartella c'è: un disco staccato non conta) e i file 3D che nessuno usa,
-        anche quelli a metà."""
-        gone = [k for k in self.config.spatial
-                if path_from_key(k).parent.is_dir() and not path_from_key(k).is_file()]
-        for key in gone:
-            del self.config.spatial[key]
-        if gone:
-            self.config.save()
-        used = {e.get("file") for e in self.config.spatial.values()}
-        if SPATIAL_DIR.is_dir():
-            for p in SPATIAL_DIR.iterdir():
-                if p.is_file() and p.name not in used:
-                    self._delete_later(p, tries=0)
+    def _scene(self, d: dict):
+        return self._sp.Scene(theta=d["theta"], dist=d["dist"], width=d["width"],
+                              elev=d["elev"], room=self._room, behind=d["behind"])
 
-    def _delete_later(self, path: Path, tries: int = 10) -> None:
-        """Su Windows un file aperto non si cancella, e il player lo tiene
-        ancora per la dissolvenza: riprova per qualche secondo. Se resta, lo
-        toglie la pulizia al prossimo avvio."""
+    def _load(self) -> bool:
+        if self._mix is not None:
+            return True
+        if self.error:
+            return False
         try:
-            path.unlink(missing_ok=True)
-        except OSError:
-            if tries > 0:
-                QTimer.singleShot(1000, lambda: self._delete_later(path, tries - 1))
+            import numpy
+            import spatial
+            self._np, self._sp = numpy, spatial
+            self._mix = spatial.LiveMix(LIVE_BLOCK)
+        except Exception as e:   # numpy o le misure della testa mancanti
+            self.error = f"{type(e).__name__}: {e}"
+            print(f"[3d] non disponibile: {self.error}", file=sys.stderr)
+            return False
+        self.set_room(self._room)
+        return True
 
-    def _next(self) -> None:
-        if self._closing or self._job or not self._queue:
+    def _prepare_tail(self, room: str) -> None:
+        if room in self._tail_busy:
             return
-        key, path, scene = self._queue.pop(0)
-        try:
-            SPATIAL_DIR.mkdir(parents=True, exist_ok=True)
-        except OSError as e:
-            self._errors[key] = f"cartella non disponibile ({e.strerror or e})"
-            self.finished.emit(key, False, self._errors[key])
-            QTimer.singleShot(0, self._next)
+        self._tail_busy.add(room)
+        sp = self._sp
+
+        def work() -> None:   # numpy lascia il GIL durante le FFT: l'audio non si ferma
+            try:
+                tail = sp.room_tail(room)
+            except Exception as e:
+                print(f"[3d] coda di {room}: {type(e).__name__}: {e}", file=sys.stderr)
+                tail = None
+            self._tail_ready.emit(room, tail)
+        threading.Thread(target=work, daemon=True).start()
+
+    def _on_tail_ready(self, room: str, tail) -> None:
+        self._tail_busy.discard(room)
+        self._tails[room] = tail
+        if room == self._room and self._mix is not None:
+            self._mix.set_room(room, tail)
+
+    def _start(self) -> None:
+        self._idle = 0
+        if self._sink is None:
+            self._open_sink()
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _open_sink(self) -> None:
+        device = QMediaDevices.defaultAudioOutput()
+        sink = QAudioSink(device, live_format(), self)
+        sink.setBufferSize(int(LIVE_RATE * LIVE_BUFFER_S) * 8)
+        io = sink.start()
+        if io is None:
+            print(f"[3d] uscita non disponibile: {device.description()}", file=sys.stderr)
+            sink.deleteLater()
             return
-        # nome nuovo a ogni preparazione: quella vecchia suona finché c'è la nuova
-        dst = SPATIAL_DIR / f"{hashlib.sha1(key.encode()).hexdigest()[:10]}-{int(time.time() * 1000)}.opus"
-        proc = QProcess(self)
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUTF8", "1")  # i titoli possono contenere qualsiasi carattere
-        proc.setProcessEnvironment(env)
-        self._proc = proc
-        self._job = {"key": key, "path": path, "scene": scene, "dst": dst, "pct": 0.0,
-                     "eta": -1.0, "t0": time.monotonic(), "buf": "", "err": "", "done": None,
-                     "cancelled": False}
-        proc.readyReadStandardOutput.connect(self._read_out)
-        proc.readyReadStandardError.connect(self._read_err)
-        proc.finished.connect(self._on_finished)
-        proc.errorOccurred.connect(self._on_error)
-        args = [str(SPATIAL_SCRIPT), path, str(dst), "--progress",
-                f"--theta={scene['theta']}", f"--dist={scene['dist']}",
-                f"--width={scene['width']}", f"--elev={scene['elev']}", f"--room={scene['room']}"]
-        if scene["behind"]:
-            args.append("--behind")
-        print(f"[3d] {Path(path).name}: {scene}", file=sys.stderr)
-        proc.start(_pythonw(), args)
-        self.queue_changed.emit()
-        self.progress.emit(key, 0.0, -1.0)
+        self._sink, self._io, self._device_id = sink, io, bytes(device.id())
+        print(f"[3d] uscita: {device.description()}", file=sys.stderr)
 
-    def _kill(self) -> None:
-        if self._job and self._proc:
-            self._job["cancelled"] = True
-            self._proc.kill()
+    def _close_sink(self) -> None:
+        if self._sink is not None:
+            self._sink.stop()
+            self._sink.deleteLater()
+        self._sink = self._io = None
 
-    def _read_out(self, final: bool = False) -> None:
-        job, proc = self._job, self._proc
-        if not job or not proc:
+    def _tick(self) -> None:
+        if self._mix is None or self._io is None:
             return
-        text = job["buf"] + bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
-        if final:
-            text += "\n"
-        *lines, job["buf"] = text.split("\n")
-        pct = None
-        for line in lines:
-            line = line.strip()
-            if line.startswith(_SPATIAL_PROGRESS):
-                pct = _num(line[len(_SPATIAL_PROGRESS):])
-            elif line.startswith(_SPATIAL_DONE):
-                try:
-                    job["done"] = json.loads(line[len(_SPATIAL_DONE):])
-                except ValueError:
-                    pass
-            elif line:
-                print(f"[3d] {line}", file=sys.stderr)
-        if pct is not None:
-            elapsed = time.monotonic() - job["t0"]
-            job["pct"] = pct
-            job["eta"] = elapsed * (100.0 - pct) / pct if pct >= 1.0 else -1.0
-            self.progress.emit(job["key"], pct, job["eta"])
+        block_bytes = LIVE_BLOCK * 8
+        written = 0
+        while self._sink.bytesFree() >= block_bytes and written < 8:
+            self._io.write(self._mix.next_block().tobytes())
+            written += 1
+        if self._mix.sources:
+            self._idle = 0
+        else:   # le code dei riverberi finiscono, poi tutto si ferma
+            self._idle += written * LIVE_BLOCK
+            if self._idle > LIVE_IDLE_S * LIVE_RATE:
+                self._timer.stop()
+                self._close_sink()
 
-    def _read_err(self) -> None:
-        job, proc = self._job, self._proc
-        if not job or not proc:
+    def _follow_default_output(self) -> None:
+        if self._sink is None:
             return
-        for line in bytes(proc.readAllStandardError()).decode("utf-8", "replace").splitlines():
-            line = line.strip()
-            if line:
-                print(f"[3d] {line}", file=sys.stderr)
-                if line.startswith("Errore:"):
-                    job["err"] = line[len("Errore:"):].strip()
-
-    def _on_finished(self, code: int, _status) -> None:
-        job, proc = self._job, self._proc
-        if job is None or proc is None:
-            return
-        self._read_out(final=True)
-        self._read_err()
-        self._job, self._proc = None, None
-        proc.deleteLater()
-        key, dst = job["key"], job["dst"]
-        if not job["cancelled"] and code == 0 and dst.is_file():
-            old = (self.config.spatial.get(key) or {}).get("file")
-            entry = dict(job["scene"])
-            entry["file"] = dst.name
-            entry["offset_ms"] = int((job["done"] or {}).get("offset_ms", 0))
-            self.config.spatial[key] = entry
-            self.config.save()
-            self.changed.emit(key)   # il mix passa al file nuovo
-            if old and old != dst.name:
-                self._delete_later(SPATIAL_DIR / old)
-            self.finished.emit(key, True, "")
-        else:
-            for p in (dst, dst.with_name(dst.name + ".part")):
-                self._delete_later(p, tries=3)
-            if job["cancelled"]:
-                self.finished.emit(key, False, "")
-            else:
-                self._errors[key] = job["err"] or f"la preparazione è terminata con codice {code}"
-                self.finished.emit(key, False, self._errors[key])
-        self.queue_changed.emit()
-        self._next()
-
-    def _on_error(self, err) -> None:
-        if err != QProcess.FailedToStart or not self._job:
-            return   # negli altri casi arriva anche finished
-        job, proc = self._job, self._proc
-        self._job, self._proc = None, None
-        if proc:
-            proc.deleteLater()
-        self._errors[job["key"]] = "impossibile avviare la preparazione"
-        self.finished.emit(job["key"], False, self._errors[job["key"]])
-        self.queue_changed.emit()
-        self._next()
+        default = QMediaDevices.defaultAudioOutput()
+        if not default.isNull() and bytes(default.id()) != self._device_id:
+            self._close_sink()
+            self._open_sink()
 
 
 # ============================ UI: riga della libreria ============================
@@ -1284,36 +1188,28 @@ class DownloadRow(QFrame):
         self.vol_slider.blockSignals(False)
         self._show_volume(value)
 
-    # ---- versione 3D ----
+    # ---- 3D ----
 
-    _SPATIAL_QSS = {
-        "none": "color: #c9a98c; background: transparent; border: 1px solid #6e4d34;",
-        "busy": "color: #ffb27a; background: transparent; border: 1px solid #ff8a3d;",
-        "ready": "color: #1a1410; background: #ff8a3d; border: 1px solid #ff8a3d;",
-        "off": "color: #ff8a3d; background: transparent; border: 1px solid #ff8a3d;",
+    _SPATIAL_LOOK = {   # aspetto, suggerimento
+        "none": ("color: #c9a98c; background: transparent; border: 1px solid #6e4d34;",
+                 "Metti questo suono in un punto intorno a te (3D in cuffia)"),
+        "on": ("color: #1a1410; background: #ff8a3d; border: 1px solid #ff8a3d;",
+               "In 3D: clicca per spostarlo"),
+        "off": ("color: #ff8a3d; background: transparent; border: 1px solid #ff8a3d;",
+                "Ha una posizione 3D, ma ora il 3D è spento"),
     }
 
-    def set_spatial_state(self, state: str, pct: float = 0.0) -> None:
-        """"none" senza 3D, "queued" in coda, "running" in preparazione,
-        "ready" pronta, "off" pronta ma il mix suona gli originali."""
-        text = {"queued": "3D…", "running": f"{pct:.0f}%"}.get(state, "3D")
-        tips = {
-            "none": "Metti questo suono in un punto intorno a te (3D in cuffia)",
-            "queued": "Versione 3D in coda",
-            "running": "Preparo la versione 3D",
-            "ready": "Versione 3D pronta: clicca per cambiarla",
-            "off": "Versione 3D pronta, ma ora suonano gli originali",
-        }
-        if (state, text) == self._spatial_state:
+    def set_spatial_state(self, state: str) -> None:
+        """"none" senza 3D, "on" in 3D, "off" con una scena ma 3D spento."""
+        if state == self._spatial_state:
             return
-        self._spatial_state = (state, text)
-        look = self._SPATIAL_QSS["busy" if state in ("queued", "running") else state]
+        self._spatial_state = state
+        look, tip = self._SPATIAL_LOOK[state]
         self.spatial_btn.setStyleSheet(
             f"QPushButton {{ {look} border-radius: 9px; padding: 0 6px; font-size: 10px;"
             " font-weight: 700; min-height: 18px; max-height: 18px; min-width: 24px; }"
             " QPushButton:hover { border: 1px solid #ffa66b; }")
-        self.spatial_btn.setText(text)
-        self.spatial_btn.setToolTip(tips[state])
+        self.spatial_btn.setToolTip(tip)
 
     # ---- download ----
 
@@ -1358,46 +1254,47 @@ class DownloadRow(QFrame):
 # volume della traccia × volume generale × dissolvenza.
 
 class Track(QObject):
-    """Un file del mix."""
+    """Un file del mix. Suona dalla sua uscita audio oppure, in 3D, passa il
+    suo audio a LiveEngine: tra le due strade c'è una dissolvenza."""
 
     ended = Signal(str)          # key: finito (ripetizione spenta)
     failed = Signal(str, str)    # key, messaggio
 
     FADE_IN_MS = 400   # i preset sono loop senza fade nel file: partirebbero di colpo
     FADE_OUT_MS = 250
+    ROUTE_MS = 400     # dall'uscita normale al 3D e ritorno
 
-    def __init__(self, key: str, path: str, source: str = "", offset_ms: int = 0,
-                 parent: QObject | None = None):
+    def __init__(self, key: str, path: str, engine: LiveEngine, parent: QObject | None = None):
         super().__init__(parent)
         self.key = key
-        self.path = path                 # l'originale: titolo, volume e chiave sono suoi
-        self.source = source or path     # il file che suona: la versione 3D, se c'è
-        self.offset_ms = offset_ms if source else 0   # 3D al punto t = originale a t + offset
-        self._pending_pos = -1           # posizione da raggiungere a file caricato
+        self.path = path
+        self.engine = engine
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
+        # L'audio decodificato arriva anche qui, al ritmo dell'uscita: serve
+        # al 3D. Finché il suono non è in 3D non se ne fa niente.
+        self._buffers = QAudioBufferOutput(live_format(), self)
+        self._buffers.audioBufferReceived.connect(self._on_buffer)
+        self.player.setAudioBufferOutput(self._buffers)
         self._gain = 0.0   # volume voluto, senza dissolvenza
         self._k = 0.0      # fattore della dissolvenza, 0–1
+        self._x = 0.0      # quanto passa dal 3D, 0–1 (in mezzo: dissolvenza)
+        self._x_target = 0.0
         self._after_fade = None   # "pause" o "dispose" a dissolvenza finita
         self.audio.setVolume(0.0)
 
         self._fade = QVariantAnimation(self)
         self._fade.valueChanged.connect(self._on_fade_step)
         self._fade.finished.connect(self._on_fade_done)
+        self._route = QVariantAnimation(self)
+        self._route.valueChanged.connect(self._on_route_step)
+        self._route.finished.connect(self._on_route_done)
 
         self.player.playbackStateChanged.connect(self._on_state)
         self.player.mediaStatusChanged.connect(self._on_status)
         self.player.errorOccurred.connect(self._on_error)
-        self.player.setSource(QUrl.fromLocalFile(str(Path(self.source).resolve())))
-
-    def start_at(self, ms: int) -> None:
-        """Sposta la riproduzione a ms, anche se il file non è ancora caricato."""
-        if self.player.mediaStatus() in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferingMedia,
-                                         QMediaPlayer.BufferedMedia):
-            self.player.setPosition(ms)
-        else:
-            self._pending_pos = ms
+        self.player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
 
     def set_loop(self, on: bool) -> None:
         self.player.setLoops(QMediaPlayer.Loops.Infinite if on else QMediaPlayer.Loops.Once)
@@ -1408,6 +1305,51 @@ class Track(QObject):
 
     def set_muted(self, muted: bool) -> None:
         self.audio.setMuted(muted)
+        self._apply()
+
+    # ---- 3D ----
+
+    def is_spatial(self) -> bool:
+        return self._x_target > 0.0
+
+    def set_spatial(self, scene: dict | None, instant: bool = False) -> bool:
+        """In 3D con questa scena, o None per l'uscita normale. False se il 3D
+        non è disponibile (il suono resta normale)."""
+        if scene is not None:
+            if self._x == 0.0 and self._x_target == 0.0:
+                if not self.engine.attach(self.key, scene):
+                    return False
+            else:
+                self.engine.set_scene(self.key, scene)
+        target = 1.0 if scene is not None else 0.0
+        if target == self._x_target:
+            return True
+        self._x_target = target
+        self._route.stop()
+        if instant:
+            self._x = target
+            self._apply()
+            self._on_route_done()
+        else:
+            self._route.setStartValue(self._x)
+            self._route.setEndValue(target)
+            self._route.setDuration(max(1, int(self.ROUTE_MS * abs(target - self._x))))
+            self._route.start()
+        return True
+
+    def _on_route_step(self, x: float) -> None:
+        self._x = x
+        self._apply()
+
+    def _on_route_done(self) -> None:
+        if self._x_target == 0.0:
+            self.engine.detach(self.key)
+
+    def _on_buffer(self, buf) -> None:
+        if self._x > 0.0 or self._x_target > 0.0:
+            self.engine.push(self.key, buf)
+
+    # ---- riproduzione ----
 
     def play(self) -> None:
         self._after_fade = None
@@ -1439,15 +1381,24 @@ class Track(QObject):
 
     def _dispose(self) -> None:
         self._fade.stop()
+        self._route.stop()
+        if self._x > 0.0 or self._x_target > 0.0:
+            self.engine.detach(self.key)
+        self._x = self._x_target = 0.0
         for sig in (self.player.playbackStateChanged, self.player.mediaStatusChanged,
-                    self.player.errorOccurred):
+                    self.player.errorOccurred, self._buffers.audioBufferReceived):
             sig.disconnect()
         self.player.stop()
         self.player.setSource(QUrl())
         self.deleteLater()
 
     def _apply(self) -> None:
-        self.audio.setVolume(self._gain * self._k)
+        # dissolvenza a potenza costante: le due strade non sono in fase
+        g = self._gain * self._k
+        a = self._x * math.pi / 2
+        self.audio.setVolume(g * math.cos(a))
+        if self._x > 0.0 or self._x_target > 0.0:
+            self.engine.set_gain(self.key, 0.0 if self.audio.isMuted() else g * math.sin(a))
 
     def _start_fade(self, end: float, ms: int) -> None:
         self._fade.stop()
@@ -1472,10 +1423,6 @@ class Track(QObject):
             self._start_fade(1.0, self.FADE_IN_MS)
 
     def _on_status(self, status) -> None:
-        if self._pending_pos >= 0 and status in (QMediaPlayer.LoadedMedia,
-                                                 QMediaPlayer.BufferedMedia):
-            self.player.setPosition(self._pending_pos)
-            self._pending_pos = -1
         if status == QMediaPlayer.EndOfMedia:
             self.ended.emit(self.key)
 
@@ -1493,6 +1440,8 @@ class Mixer(QObject):
     changed = Signal()                   # riepilogo cambiato (titoli, play/pausa)
     track_failed = Signal(str, str)      # key, messaggio
     volume_changed = Signal(str, int)    # key, volume della traccia 0–100
+    spatial_changed = Signal(str)        # key ("" = tutti): scena 3D o confronto cambiati
+    orbit_moved = Signal()               # i suoni «In movimento» si sono spostati
 
     def __init__(self, config: Config, parent: QObject | None = None):
         super().__init__(parent)
@@ -1514,16 +1463,85 @@ class Mixer(QObject):
         self._devices = QMediaDevices(self)
         self._devices.audioOutputsChanged.connect(self._follow_default_output)
 
-        # Il file da suonare per un suono: (versione 3D, spostamento in ms), o
-        # ("", 0) per l'originale. Lo imposta il pannello (SpatialJobs.source).
-        self.source_for = lambda key: ("", 0)
+        # 3D in cuffia: i suoni con una scena passano da qui
+        self.engine = LiveEngine(self)
+        self.engine.set_room(self.config.spatial_room)
+        # «In movimento»: la direzione del momento, che non si salva
+        self._orbit_theta: dict[str, float] = {}
+        self._orbit = QTimer(self)
+        self._orbit.setInterval(100)
+        self._orbit.timeout.connect(self._move_orbits)
 
-    # ---- stato ----
+    # ---- 3D ----
 
     def is_spatial(self, key: str) -> bool:
-        """Il suono suona nella sua versione 3D."""
+        """Il suono suona in 3D."""
         t = self._tracks.get(key)
-        return bool(t and t.source != t.path)
+        return bool(t and t.is_spatial())
+
+    def scene(self, key: str) -> dict | None:
+        """La scena 3D salvata di key (anche se ora il confronto la spegne)."""
+        sc = self.config.spatial.get(key)
+        return scene_of(sc) if sc else None
+
+    def live_theta(self, key: str) -> float | None:
+        """Dove si trova adesso un suono «In movimento»."""
+        return self._orbit_theta.get(key)
+
+    def set_scene(self, key: str, scene: dict | None) -> None:
+        """La scena 3D di key; None lo fa tornare normale. Si sente subito."""
+        if scene is None:
+            self.config.spatial.pop(key, None)
+        else:
+            self.config.spatial[key] = scene_of(scene)
+        self._orbit_theta.pop(key, None)   # chi si muove riparte da qui
+        self._save_timer.start()
+        self._route(key)
+        self.spatial_changed.emit(key)
+
+    def set_spatial_on(self, on: bool) -> None:
+        """Tutto il mix in 3D, o tutto senza (per confrontare)."""
+        self.config.spatial_on = on
+        self.config.save()
+        for key in list(self._tracks):
+            self._route(key)
+        self.spatial_changed.emit("")
+
+    def set_room(self, room: str) -> None:
+        """L'ambiente di tutta la scena."""
+        self.config.spatial_room = room
+        self._save_timer.start()
+        self.engine.set_room(room)
+        self.spatial_changed.emit("")
+
+    def _active_scene(self, key: str) -> dict | None:
+        return self.scene(key) if self.config.spatial_on else None
+
+    def _route(self, key: str, instant: bool = False) -> None:
+        t = self._tracks.get(key)
+        if t is not None and not t.set_spatial(self._active_scene(key), instant):
+            print(f"[3d] {key}: resta senza 3D ({self.engine.error})", file=sys.stderr)
+        moving = any(self.is_spatial(k) and (self._active_scene(k) or {}).get("moving")
+                     for k in self._tracks)
+        if moving and not self._orbit.isActive():
+            self._orbit.start()
+        elif not moving:
+            self._orbit.stop()
+        self.changed.emit()   # le strisce dicono «3D»
+
+    def _move_orbits(self) -> None:
+        if self._paused:
+            return
+        for key in self._tracks:
+            sc = self._active_scene(key)
+            if sc and sc["moving"] and self.is_spatial(key):
+                theta = self._orbit_theta.get(key, sc["theta"]) + ORBIT_DEG_S * 0.1
+                theta = (theta + 180.0) % 360.0 - 180.0
+                self._orbit_theta[key] = theta
+                self.engine.set_scene(key, {**sc, "theta": theta})
+        self.orbit_moved.emit()
+
+    # ---- stato ----
 
     def state(self, key: str) -> str:
         """Stato della riga di key: "off", "paused" o "playing"."""
@@ -1624,8 +1642,11 @@ class Mixer(QObject):
             self._remove(key, fade=False)
 
     def forget(self, path: str) -> None:
-        """File eliminato: via anche il suo volume salvato."""
-        if self.config.track_volumes.pop(path_key(path), None) is not None:
+        """File eliminato: via anche il suo volume e la sua scena 3D."""
+        key = path_key(path)
+        vol = self.config.track_volumes.pop(key, None)
+        scene = self.config.spatial.pop(key, None)
+        if vol is not None or scene is not None:
             self.config.save()
 
     def set_volume(self, path: str, value: int) -> None:
@@ -1655,6 +1676,8 @@ class Mixer(QObject):
             t.set_loop(on)
 
     def shutdown(self) -> None:
+        self._orbit.stop()
+        self.engine.shutdown()
         if self._save_timer.isActive():
             self._save_timer.stop()
             self.config.save()
@@ -1665,51 +1688,23 @@ class Mixer(QObject):
         vol = self.config.track_volumes.get(key, TRACK_VOLUME_DEFAULT)
         return vol / 100.0 * self.config.volume / 100.0
 
-    def _make_track(self, key: str, path: str) -> Track:
-        source, offset = self.source_for(key)
-        t = Track(key, path, source, offset, self)
+    def _add(self, path: str) -> None:
+        key = path_key(path)
+        t = Track(key, path, self.engine, self)
         t.set_loop(self.config.loop)
         t.set_gain(self._gain(key))
         t.set_muted(self._muted)
         t.ended.connect(self._on_ended)
         t.failed.connect(self._on_failed)
-        return t
-
-    def _add(self, path: str) -> None:
-        key = path_key(path)
-        self._tracks[key] = self._make_track(key, path)
-
-    def refresh_source(self, key: str) -> None:
-        """Il file da suonare per key è cambiato (versione 3D pronta, tolta,
-        oppure confronto con l'originale): passa al nuovo con una dissolvenza,
-        dallo stesso punto del suono."""
-        old = self._tracks.get(key)
-        if old is None:
-            return
-        source, _offset = self.source_for(key)
-        if (source or old.path) == old.source:
-            return
-        pos, dur = old.player.position(), old.player.duration()
-        new = self._make_track(key, old.path)
-        at = pos + old.offset_ms - new.offset_ms   # stesso punto dell'originale
-        new.start_at(at % dur if dur > 0 else max(0, at))
-        self._tracks[key] = new   # stesso posto nel mix: la chiave c'era già
-        # il vecchio sfuma da solo: i suoi segnali non devono più toccare il mix
-        old.ended.disconnect(self._on_ended)
-        old.failed.disconnect(self._on_failed)
-        if self._paused:
-            old.remove(fade=False)
-        else:
-            new.play()
-            old.remove(fade=True)
-        self.track_state_changed.emit(key)
-        self.changed.emit()
+        self._tracks[key] = t
+        self._route(key, instant=True)   # in 3D da subito, se ha una scena
 
     def _remove(self, key: str, fade: bool) -> None:
         t = self._tracks.pop(key, None)
         if t is None:
             return
         t.remove(fade)
+        self._orbit_theta.pop(key, None)
         if not self._tracks:
             self._paused = True
         self._save_mix()
@@ -2081,7 +2076,7 @@ class SceneMap(QWidget):
     """La scena vista dall'alto: tu al centro, con il naso verso «davanti», e
     i suoni intorno fino a 5 m. Un suono si trascina per cambiarne direzione e
     distanza; un click in un punto vuoto ci porta quello scelto. Pallino
-    pieno: versione 3D pronta così; vuoto: ancora da preparare."""
+    pieno: il suono è in 3D; vuoto: suona com'era."""
 
     picked = Signal(str)   # key del suono scelto
     moved = Signal(str)    # key del suono spostato
@@ -2263,19 +2258,24 @@ class SceneMap(QWidget):
 
 
 class SceneView(QWidget):
-    """La scena 3D nel pannello: la mappa con i suoni del mix (e quello da cui
-    si è aperta) e, per il suono scelto, larghezza, altezza, ambiente e
-    finestra. «Applica» fa preparare le versioni 3D dei suoni cambiati."""
+    """La scena 3D nel pannello: la mappa con i suoni del mix e, per quello
+    scelto, larghezza, altezza, finestra e movimento; l'ambiente vale per
+    tutti. Ogni cambiamento si sente subito."""
 
     back_requested = Signal()
+    FLUSH_MS = 40   # trascinando, i filtri si rifanno al massimo 25 volte al secondo
 
-    def __init__(self, spatial: SpatialJobs, parent: QWidget | None = None):
+    def __init__(self, mixer: Mixer, parent: QWidget | None = None):
         super().__init__(parent)
-        self.spatial = spatial
+        self.mixer = mixer
         self._items: list[dict] = []
         self._current = ""
-        self._touched: set[str] = set()   # suoni nuovi che l'utente ha già spostato
         self._loading = False
+        self._pending: set[str] = set()   # suoni spostati, da mandare al mix
+        self._flush_timer = QTimer(self)
+        self._flush_timer.setSingleShot(True)
+        self._flush_timer.setInterval(self.FLUSH_MS)
+        self._flush_timer.timeout.connect(self._flush)
         self.setStyleSheet("""
             QLabel#name { font-weight: 700; font-size: 12px; }
             QLabel#where { color: #ffb27a; font-size: 11px; }
@@ -2294,18 +2294,13 @@ class SceneView(QWidget):
                 background: transparent; border: none; color: #c9a98c; font-size: 12px; padding: 2px 0;
             }
             QPushButton#back:hover { color: #fff4e8; }
-            QProgressBar {
-                background: #2b2018; border: none; border-radius: 3px;
-                min-height: 6px; max-height: 6px; color: transparent;
-            }
-            QProgressBar::chunk { background: #ff8a3d; border-radius: 3px; }
         """ + _SLIDER_QSS)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(8)
 
-        # Riga 1: indietro e confronto originale / 3D di tutto il mix
+        # Riga 1: indietro e confronto senza 3D / 3D di tutto il mix
         head = QHBoxLayout()
         self.back_btn = QPushButton("‹  Libreria")
         self.back_btn.setObjectName("back")
@@ -2313,12 +2308,12 @@ class SceneView(QWidget):
         self.back_btn.clicked.connect(self.back_requested)
         head.addWidget(self.back_btn)
         head.addStretch(1)
-        self.ab_orig = self._seg("Originale", "Tutto il mix con i suoni originali, per confrontare")
-        self.ab_3d = self._seg("3D", "Tutto il mix con le versioni 3D pronte")
-        self.ab_orig.clicked.connect(lambda: self.spatial.set_enabled(False))
-        self.ab_3d.clicked.connect(lambda: self.spatial.set_enabled(True))
-        head.addWidget(self.ab_orig)
-        head.addWidget(self.ab_3d)
+        self.ab_off = self._seg("Senza 3D", "Tutto il mix com'era, per confrontare")
+        self.ab_on = self._seg("3D", "Tutto il mix nella scena 3D")
+        self.ab_off.clicked.connect(lambda: self.mixer.set_spatial_on(False))
+        self.ab_on.clicked.connect(lambda: self.mixer.set_spatial_on(True))
+        head.addWidget(self.ab_off)
+        head.addWidget(self.ab_on)
         outer.addLayout(head)
 
         hint = QLabel("Ascolta in cuffia. Se le cuffie hanno un loro 3D (come 360 Spatial "
@@ -2371,11 +2366,21 @@ class SceneView(QWidget):
             row.addWidget(b)
         row.addStretch(1)
 
+        row = self._field_row(body, "")
+        self.behind_btn = self._seg("Dietro una finestra", "Arrivano soprattutto i suoni bassi, "
+                                    "come da fuori")
+        self.behind_btn.clicked.connect(lambda on: self._edit(behind=on))
+        self.moving_btn = self._seg("In movimento", "Gira piano intorno a te: un giro in 45 s")
+        self.moving_btn.clicked.connect(self._on_moving)
+        row.addWidget(self.behind_btn)
+        row.addWidget(self.moving_btn)
+        row.addStretch(1)
+
         row = self._field_row(body, "Ambiente")
         self.room_btns: list[tuple[str, QPushButton]] = []
         for room, text, tip in SPATIAL_ROOMS:
-            b = self._seg(text, tip)
-            b.clicked.connect(lambda _c=False, r=room: self._edit(room=r))
+            b = self._seg(text, tip + " Vale per tutti i suoni.")
+            b.clicked.connect(lambda _c=False, r=room: self._set_room(r))
             self.room_btns.append((room, b))
             row.addWidget(b)
         row.addStretch(1)
@@ -2383,13 +2388,6 @@ class SceneView(QWidget):
         self.room_hint.setObjectName("hint")
         self.room_hint.setContentsMargins(66, 0, 0, 0)
         body.addWidget(self.room_hint)
-
-        row = self._field_row(body, "")
-        self.behind_btn = self._seg("Dietro una finestra", "Arrivano soprattutto i suoni bassi, "
-                                    "come da fuori")
-        self.behind_btn.clicked.connect(lambda on: self._edit(behind=on))
-        row.addWidget(self.behind_btn)
-        row.addStretch(1)
 
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
@@ -2400,48 +2398,18 @@ class SceneView(QWidget):
         self.scroll.setFrameShape(QFrame.NoFrame)
         outer.addWidget(self.scroll, 1)
 
-        # Preparazione in corso (di qualsiasi suono)
-        self.job_box = QWidget()
-        job = QVBoxLayout(self.job_box)
-        job.setContentsMargins(0, 0, 0, 0)
-        job.setSpacing(3)
-        job_top = QHBoxLayout()
-        self.job_lbl = QLabel()
-        self.job_lbl.setObjectName("hint")
-        self.job_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        self.job_cancel = QPushButton("Interrompi")
-        self.job_cancel.setObjectName("secondary")
-        self.job_cancel.setCursor(Qt.PointingHandCursor)
-        self.job_cancel.clicked.connect(self.spatial.cancel_running)
-        job_top.addWidget(self.job_lbl, 1)
-        job_top.addWidget(self.job_cancel)
-        self.job_bar = QProgressBar()
-        self.job_bar.setRange(0, 100)
-        job.addLayout(job_top)
-        job.addWidget(self.job_bar)
-        outer.addWidget(self.job_box)
-
         bottom = QHBoxLayout()
-        self.remove_btn = QPushButton("Togli 3D")
+        self.remove_btn = QPushButton("Togli dal 3D")
         self.remove_btn.setObjectName("secondary")
         self.remove_btn.setCursor(Qt.PointingHandCursor)
-        self.remove_btn.setToolTip("Questo suono torna com'era: la versione 3D si cancella")
+        self.remove_btn.setToolTip("Questo suono torna a suonare com'era")
         self.remove_btn.clicked.connect(self._remove)
-        self.apply_btn = QPushButton("Applica")
-        self.apply_btn.setObjectName("primary")
-        self.apply_btn.setCursor(Qt.PointingHandCursor)
-        self.apply_btn.setToolTip("Prepara la versione 3D dei suoni cambiati: il mix la usa "
-                                  "appena è pronta")
-        self.apply_btn.clicked.connect(self._apply)
         bottom.addWidget(self.remove_btn)
         bottom.addStretch(1)
-        bottom.addWidget(self.apply_btn)
         outer.addLayout(bottom)
 
-        spatial.progress.connect(lambda *_: self._refresh())
-        spatial.finished.connect(lambda *_: self._refresh())
-        spatial.queue_changed.connect(self._refresh)
-        spatial.changed.connect(lambda _key: self._refresh())
+        mixer.orbit_moved.connect(self._on_orbit)
+        mixer.spatial_changed.connect(lambda _key: self._refresh())
 
     @staticmethod
     def _seg(text: str, tip: str) -> QPushButton:
@@ -2471,25 +2439,23 @@ class SceneView(QWidget):
     # ---- suoni ----
 
     def open(self, entries: list[tuple[str, str]], current: str) -> None:
-        """entries: (key, file originale) dei suoni da mostrare."""
-        room = self.spatial.common_room()
+        """entries: (key, file) dei suoni da mostrare."""
+        self._flush()
         self._items = []
         for i, (key, path) in enumerate(entries):
-            sc = self.spatial.wanted_scene(key)
             self._items.append({"key": key, "path": path, "name": Path(path).stem,
                                 "color": SCENE_COLORS[i % len(SCENE_COLORS)],
-                                "scene": dict(sc) if sc else None})
-        # i suoni ancora senza 3D vanno dove non c'è già nessuno
+                                "scene": self.mixer.scene(key)})
+        # i suoni ancora senza 3D si propongono dove non c'è già nessuno
         taken = [it["scene"]["theta"] for it in self._items if it["scene"]]
-        for i, it in enumerate(self._items):
+        for it in self._items:
             if it["scene"] is None:
-                it["scene"] = default_scene(i, room)
-                it["scene"]["theta"] = self._free_direction(taken)
+                it["scene"] = default_scene(self._free_direction(taken))
                 taken.append(it["scene"]["theta"])
-        self._touched = set()
         keys = [it["key"] for it in self._items]
         self._current = current if current in keys else (keys[0] if keys else "")
         self.map.set_items(self._items, self._current)
+        self._on_orbit()
         self._load_controls()
         self._refresh()
         self.map.setFocus()
@@ -2511,38 +2477,74 @@ class SceneView(QWidget):
     def _cur(self) -> dict | None:
         return next((it for it in self._items if it["key"] == self._current), None)
 
-    def _dirty(self, it: dict) -> bool:
-        """Il suono ha modifiche ancora da preparare."""
-        wanted = self.spatial.wanted_scene(it["key"])
-        if wanted is None:
-            return it["key"] in self._touched
-        return scene_of(it["scene"]) != wanted
-
     def _on_picked(self, key: str) -> None:
         self._current = key
         self._load_controls()
         self._refresh()
 
     def _on_moved(self, key: str) -> None:
-        self._touched.add(key)
-        self._refresh()
+        """Trascinando: al mix con un poco di calma (_flush)."""
+        self._pending.add(key)
+        if not self._flush_timer.isActive():
+            self._flush_timer.start()
+        it = self._cur()
+        if it and it["key"] == key:
+            self.where_lbl.setText(scene_text(it["scene"]))
+
+    def _flush(self) -> None:
+        self._flush_timer.stop()
+        pending, self._pending = self._pending, set()
+        for it in self._items:
+            if it["key"] in pending:
+                self.mixer.set_scene(it["key"], it["scene"])
 
     def _edit(self, **changes) -> None:
         it = self._cur()
         if not it or self._loading:
             return
         it["scene"].update(changes)
-        self._touched.add(it["key"])
+        self._pending.add(it["key"])
+        self._flush()
         self._load_controls()
-        self._refresh()
+
+    def _on_moving(self, on: bool) -> None:
+        it = self._cur()
+        if not it:
+            return
+        live = self.mixer.live_theta(it["key"])
+        if not on and live is not None:   # si ferma dove si trova
+            it["scene"]["theta"] = int(round(live))
+        self._edit(moving=on)
+
+    def _on_orbit(self) -> None:
+        """I suoni «In movimento» si spostano anche sulla mappa."""
+        moved = False
+        for it in self._items:
+            live = self.mixer.live_theta(it["key"])
+            if live is not None and it["scene"].get("moving") and it["key"] not in self._pending:
+                it["scene"]["theta"] = int(round(live))
+                moved = True
+        if moved and self.isVisible():
+            self.map.update()
+            it = self._cur()
+            if it:
+                self.where_lbl.setText(scene_text(it["scene"]))
+
+    def _set_room(self, room: str) -> None:
+        self.mixer.set_room(room)
+        self._load_controls()
 
     def _load_controls(self) -> None:
         it = self._cur()
         self.map.current = self._current   # anche quando la scelta non viene dalla mappa
         self.map.update()
-        for w in (self.width_slider, self.behind_btn,
-                  *(b for _e, b in self.height_btns), *(b for _r, b in self.room_btns)):
+        for w in (self.width_slider, self.behind_btn, self.moving_btn,
+                  *(b for _e, b in self.height_btns)):
             w.setEnabled(it is not None)
+        room = self.mixer.config.spatial_room
+        for r, b in self.room_btns:
+            b.setChecked(r == room)
+        self.room_hint.setText(next((t for r, _n, t in SPATIAL_ROOMS if r == room), ""))
         if not it:
             return
         sc = it["scene"]
@@ -2553,81 +2555,46 @@ class SceneView(QWidget):
         near = min(SPATIAL_HEIGHTS, key=lambda h: abs(h[0] - sc["elev"]))[0]
         for elev, b in self.height_btns:
             b.setChecked(elev == near)
-        for room, b in self.room_btns:
-            b.setChecked(room == sc["room"])
-        self.room_hint.setText(next(t for r, _n, t in SPATIAL_ROOMS if r == sc["room"]))
         self.behind_btn.setChecked(bool(sc["behind"]))
+        self.moving_btn.setChecked(bool(sc.get("moving")))
         fm = self.name_lbl.fontMetrics()
         self.name_lbl.setText(fm.elidedText(it["name"], Qt.ElideRight, 220))
         self.name_lbl.setToolTip(it["name"])
         self.name_lbl.setStyleSheet(f"color: {it['color']};")
+        self.where_lbl.setText(scene_text(sc))
 
     def _refresh(self) -> None:
         if not self._items:
             return
-        on = self.spatial.config.spatial_on
-        ready = self.spatial.any_ready()
-        self.ab_orig.setChecked(not on)
-        self.ab_3d.setChecked(on)
-        self.ab_orig.setEnabled(ready)
-        self.ab_3d.setEnabled(ready)
-
+        on = self.mixer.config.spatial_on
+        self.ab_off.setChecked(not on)
+        self.ab_on.setChecked(on)
         for it in self._items:
-            it["filled"] = self.spatial.state(it["key"]) == "ready" and not self._dirty(it)
+            it["filled"] = self.mixer.is_spatial(it["key"])
         self.map.update()
-
         it = self._cur()
-        if it:
-            key = it["key"]
-            state, err, dirty = self.spatial.state(key), self.spatial.error(key), self._dirty(it)
-            self.where_lbl.setText(scene_text(it["scene"]))
-            if state == "running":
-                _k, pct, eta = self.spatial.running()
-                status = f"Preparo la versione 3D: {pct:.0f}%" + (f", {eta_text(eta)}." if eta >= 0 else ".")
-            elif state == "queued":
-                status = "In coda: parte quando finisce quella in preparazione."
-            elif dirty and self.spatial.scene(key):
-                status = "Modifiche da applicare: finché non è pronta suona la versione di prima."
-            elif dirty:
-                status = "Premi Applica: Cove prepara la versione 3D e il mix la usa appena è pronta."
-            elif err:
-                status = f"Non riuscito: {err}"
-            elif state == "ready":
-                status = "Versione 3D pronta." + ("" if on else " Ora però suonano gli originali.")
-            else:
-                status = "Ancora com'era: spostalo dove vuoi e premi Applica."
-            self.status_lbl.setText(status)
-            self.remove_btn.setVisible(state != "none" or self.spatial.scene(key) is not None)
-
-        rkey, pct, eta = self.spatial.running()
-        if rkey:
-            name = next((i["name"] for i in self._items if i["key"] == rkey), path_from_key(rkey).stem)
-            name = self.job_lbl.fontMetrics().elidedText(name, Qt.ElideRight, 150)
-            self.job_lbl.setText(f"Preparo «{name}»: {pct:.0f}%"
-                                 + (f" · {eta_text(eta)}" if eta >= 0 else ""))
-            self.job_bar.setValue(int(pct))
-        self.job_box.setVisible(bool(rkey))
-
-        n = sum(1 for i in self._items if self._dirty(i))
-        self.apply_btn.setEnabled(n > 0)
-        self.apply_btn.setText("Applica" if n <= 1 else f"Applica a {n} suoni")
-
-    def _apply(self) -> None:
-        for it in self._items:
-            if self._dirty(it):
-                self.spatial.request(it["key"], it["path"], it["scene"])
-        self._touched.clear()
-        self._refresh()
+        if not it:
+            return
+        key = it["key"]
+        has_scene = self.mixer.scene(key) is not None
+        if self.mixer.engine.error:
+            status = f"Il 3D non è disponibile: {self.mixer.engine.error}"
+        elif has_scene and not on:
+            status = "3D spento: premi «3D» in alto per sentire la scena."
+        elif has_scene:
+            status = "In 3D: trascinalo per spostarlo, si sente subito."
+        else:
+            status = "Suona com'era: trascinalo per metterlo intorno a te."
+        self.status_lbl.setText(status)
+        self.remove_btn.setVisible(has_scene)
 
     def _remove(self) -> None:
         it = self._cur()
         if not it:
             return
-        self.spatial.remove(it["key"])
-        theta = it["scene"]["theta"]   # resta dov'era, solo con le impostazioni di base
-        it["scene"] = default_scene(self._items.index(it), self.spatial.common_room())
-        it["scene"]["theta"] = theta
-        self._touched.discard(it["key"])
+        self._pending.discard(it["key"])
+        self.mixer.set_scene(it["key"], None)   # resta sulla mappa dov'era, ma suona com'era
+        it["scene"]["moving"] = False
         self._load_controls()
         self._refresh()
 
@@ -2785,17 +2752,14 @@ class PopupWindow(QWidget):
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         library.addWidget(self.scroll, 1)
 
-        # Versioni 3D: il mix le suona al posto degli originali quando sono pronte
-        self.spatial = SpatialJobs(self.config, self)
-
-        # Mixer: più file insieme; in fondo i controlli generali
+        # Mixer: più file insieme, anche in 3D; in fondo i controlli generali
         self.mixer = Mixer(self.config, self)
-        self.mixer.source_for = self.spatial.source
         self.mixer.track_state_changed.connect(self._sync_rows)
         self.mixer.track_failed.connect(self._on_track_failed)
+        self.mixer.spatial_changed.connect(self._sync_spatial_rows)
 
         self._scene_open = False
-        self.scene_view = SceneView(self.spatial)
+        self.scene_view = SceneView(self.mixer)
         self.scene_view.back_requested.connect(self.close_scene)
         self.scene_view.hide()
         inner.addWidget(self.scene_view, 1)
@@ -2806,11 +2770,6 @@ class PopupWindow(QWidget):
         self.mixer.volume_changed.connect(self._sync_volume)
         # il riquadro del mix cresce con i suoni: il pannello si adatta
         self.mixer.changed.connect(self._resize_animated)
-
-        self.spatial.changed.connect(self._on_spatial_changed)
-        self.spatial.progress.connect(lambda key, _pct, _eta: self._sync_spatial_rows(key))
-        self.spatial.queue_changed.connect(self._sync_spatial_rows)
-        self.spatial.finished.connect(self._on_spatial_finished)
 
         # Animazione
         self._anim = QPropertyAnimation(self, b"geometry")
@@ -2999,7 +2958,7 @@ class PopupWindow(QWidget):
         if row.is_library:
             row.set_play_state(self.mixer.state(row.key))
             row.set_volume(self.mixer.volume(row.file_path))
-            row.set_spatial_state(*self._spatial_row_state(row.key))
+            row.set_spatial_state(self._spatial_row_state(row.key))
 
     @Slot(str)
     def _sync_rows(self, key: str) -> None:
@@ -3136,7 +3095,6 @@ class PopupWindow(QWidget):
         se il salvataggio era in attesa."""
         for dl in list(self._downloads.values()):
             dl.shutdown()
-        self.spatial.shutdown()
         self.mixer.shutdown()
 
     def _connect_row(self, row: DownloadRow) -> None:
@@ -3204,8 +3162,6 @@ class PopupWindow(QWidget):
             for row in rows:
                 row.show_error(f"Impossibile eliminare: {e.strerror or e}")
             return
-        if not hide:   # la versione 3D di un suono incluso resta per quando torna
-            self.spatial.remove(key)
         for row in rows:  # rimuovi anche la riga
             self._remove_row(row)
         self.mixer.forget(file_path)
@@ -3290,10 +3246,15 @@ class PopupWindow(QWidget):
 
     @Slot(str)
     def open_scene(self, file_path: str = "") -> None:
-        """La scena 3D con i suoni del mix, più file_path se non c'è già."""
-        entries = [(k, self.mixer.track_path(k)) for k in self.mixer.keys()]
+        """La scena 3D con i suoni del mix. file_path entra nel mix (per
+        sentirlo mentre lo si sposta) ed è quello scelto."""
         key = path_key(file_path) if file_path else ""
-        if key and key not in {k for k, _p in entries}:
+        if key and key not in self.mixer.keys():
+            self._toggle_track(file_path)
+        elif key and not self.mixer.is_playing():
+            self.mixer.play_all()
+        entries = [(k, self.mixer.track_path(k)) for k in self.mixer.keys()]
+        if key and key not in {k for k, _p in entries}:   # non si è potuto aggiungere
             entries.insert(0, (key, file_path))
         if not entries:
             return
@@ -3311,38 +3272,16 @@ class PopupWindow(QWidget):
         self.folder_btn.show()
         self._resize_animated()
 
-    def _spatial_row_state(self, key: str) -> tuple[str, float]:
-        state = self.spatial.state(key)
-        if state == "running":
-            return state, self.spatial.running()[1]
-        if state == "ready" and not self.config.spatial_on:
-            return "off", 0.0
-        return state, 0.0
+    def _spatial_row_state(self, key: str) -> str:
+        if self.mixer.scene(key) is None:
+            return "none"
+        return "on" if self.config.spatial_on else "off"
 
+    @Slot(str)
     def _sync_spatial_rows(self, key: str = "") -> None:
         for row in self._rows.values():
             if row.is_library and (not key or row.key == key):
-                row.set_spatial_state(*self._spatial_row_state(row.key))
-
-    @Slot(str)
-    def _on_spatial_changed(self, key: str) -> None:
-        self.mixer.refresh_source(key)
-        self._sync_spatial_rows()   # anche il confronto con gli originali li cambia tutti
-
-    @Slot(str, bool, str)
-    def _on_spatial_finished(self, key: str, ok: bool, error: str) -> None:
-        """A pannello chiuso una notifica dice che la versione 3D è pronta
-        (preparare un file di ore richiede minuti)."""
-        tray = getattr(QApplication.instance(), "tray_ref", None)
-        if not tray or self.isVisible() or (not ok and not error):
-            return
-        name = next((Path(r.file_path).stem for r in self._rows.values()
-                     if r.is_library and r.key == key), path_from_key(key).stem)
-        if ok:
-            tray.showMessage("Versione 3D pronta", name, QSystemTrayIcon.Information, 4000)
-        else:
-            tray.showMessage("Versione 3D non riuscita", f"{name}: {error}",
-                             QSystemTrayIcon.Warning, 5000)
+                row.set_spatial_state(self._spatial_row_state(row.key))
 
 
 # ============================ Tasti multimediali ============================

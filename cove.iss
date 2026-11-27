@@ -79,9 +79,8 @@ Filename: "{app}\{#AppExeName}"; Description: "Avvia {#AppName}"; Flags: nowait 
 ; Lascia in piedi config.json e audio/ scaricati dall'utente.
 ; Eliminiamo solo i file generati dall'app stessa: le cache __pycache__ (anche
 ; quelle che Python crea dentro runtime\), le versioni di yt-dlp scaricate da
-; PyPI, le versioni 3D dei suoni (si rifanno dagli originali) e il log.
+; PyPI e il log.
 Type: filesandordirs; Name: "{app}\__pycache__"
 Type: filesandordirs; Name: "{app}\runtime"
 Type: filesandordirs; Name: "{app}\ytdlp"
-Type: filesandordirs; Name: "{app}d"
 Type: files; Name: "{app}\cove.log"

@@ -1,39 +1,27 @@
-"""Versione 3D di un suono, per l'ascolto in cuffia.
+"""Il 3D in cuffia dei suoni di Cove.
 
-Cove non mescola l'audio da sé: ogni suono del mix è un QMediaPlayer. Per
-mettere un suono in un punto intorno a chi ascolta se ne prepara una volta una
-versione nuova, stereo binaurale: in cuffia arriva da quella direzione, da
-quella distanza e dentro quell'ambiente. L'originale non si tocca.
-
-Come si costruisce:
+Un suono messo in un punto intorno a chi ascolta passa per filtri che imitano
+come lo riceverebbero le due orecchie:
 - ogni canale dell'originale diventa una o più sorgenti virtuali, filtrate
   con le misure della testa KU100 di SADIE II (data/hrtf_sadie_ku100.npz)
-  per la loro direzione; più è largo il suono, più sorgenti, sfasate tra loro;
+  per la loro direzione; più il suono è largo, più sorgenti, ognuna con un
+  suo decorrelatore;
 - la distanza abbassa il volume e un poco le frequenze alte (l'aria);
 - l'ambiente aggiunge le riflessioni di pareti, pavimento e soffitto
   (sorgenti immagine fino al secondo ordine, ognuna dalla sua direzione) e
   una coda di riverbero che si spegne prima sugli acuti;
-- dietro una finestra passano soprattutto le frequenze basse;
-- tutto si riduce a quattro filtri, da ogni canale dell'originale a ogni
-  orecchio, applicati al file intero a blocchi con la FFT.
+- dietro una finestra passano soprattutto le frequenze basse.
 
-La convoluzione è circolare: la coda del riverbero alla fine del file ricade
-all'inizio, così il suono ripetuto non ha stacchi. Per scrivere il file in un
-solo passaggio l'uscita è ruotata della lunghezza dei filtri (al massimo
-qualche secondo): per un suono d'ambiente in ripetizione non cambia nulla.
-
-Cove lo lancia in un processo a parte, uno alla volta; a mano:
-    python spatial.py ORIGINALE DESTINAZIONE.opus --theta -30 --dist 1.5 --room baita
+Il calcolo è in diretta (LiveMix): Cove gli passa l'audio che i suoi player
+stanno suonando e ne riceve, a blocchi da 43 ms, lo stereo da mandare in
+cuffia. I filtri di un suono si rifanno in pochi millisecondi, quindi lo si
+può spostare mentre suona; la coda dell'ambiente è una sola per tutti.
+Questo modulo non usa Qt.
 """
 from __future__ import annotations
 
-import argparse
-import json
 import math
-import os
-import sys
-import time
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 
 import numpy as np
@@ -45,9 +33,7 @@ SR = 48000
 SPEED_OF_SOUND = 343.0    # m/s
 EAR_HEIGHT = 1.2          # m, seduti
 MIN_DIST, MAX_DIST = 0.5, 5.0
-OPUS_LEVEL = 0.7          # compression_level di libsndfile: circa 160 kbps in stereo
-PROGRESS_TAG = "COVE-3D|"
-DONE_TAG = "COVE-3D-DONE|"
+TAIL_SEED = 20261127      # stessa stanza, stessa coda
 
 # Copie dello stesso suono in un suono largo: ognuna passa per un suo filtro
 # a impulsi sparsi (rumore "velvet") lungo questi millisecondi. Così non si
@@ -275,8 +261,9 @@ def _behind_window(h: np.ndarray) -> np.ndarray:
     return np.fft.irfft(np.fft.rfft(h, nfft, axis=-1) * resp, nfft, axis=-1)[..., : n + extra]
 
 
-def design(scene: Scene, hrtf: Hrtf) -> np.ndarray:
-    """I filtri della scena: (canale dell'originale, orecchio, campioni)."""
+def design(scene: Scene, hrtf: Hrtf, with_tail: bool = True) -> np.ndarray:
+    """I filtri della scena: (canale dell'originale, orecchio, campioni). In
+    diretta la coda dell'ambiente è a parte (room_tail), una per tutti."""
     s = scene.normalized()
     room = ROOMS[s.room]
     g = 1.0 / max(s.dist, 1.0)
@@ -284,8 +271,7 @@ def design(scene: Scene, hrtf: Hrtf) -> np.ndarray:
     # taglio degli acuti, seme del decorrelatore)
     taps = [(w, th, s.elev, 0.0, g, s.dist, None, seed) for w, th, seed in _virtual_sources(s)]
     taps += [(*r, None) for r in _reflections(s, room)]
-    # stessa scena, stesso file: il rumore della coda è sempre lo stesso
-    tail = _tail(room, np.random.default_rng(20261127))
+    tail = _tail(room, np.random.default_rng(TAIL_SEED)) if with_tail else None
 
     pad = 1024   # coda dei passa-basso
     decor = int(DECORRELATE_MS / 1000.0 * SR)
@@ -314,28 +300,16 @@ def design(scene: Scene, hrtf: Hrtf) -> np.ndarray:
     return h[:, :, : (nz[-1] + 1 if len(nz) else 1)].astype(np.float32)
 
 
-# ---------------------------------------------------------------- convoluzione
+def room_tail(room_id: str) -> np.ndarray | None:
+    """La coda di un ambiente (2, campioni), energia 1 per orecchio. Farla
+    richiede fino a 0,2 s: Cove la prepara a parte, una volta per ambiente."""
+    return _tail(ROOMS.get(room_id, ROOMS["nessuno"]), np.random.default_rng(TAIL_SEED))
 
-class Convolver:
-    """Convoluzione a blocchi (overlap-add) di uno stereo con i quattro filtri."""
 
-    def __init__(self, h: np.ndarray):
-        self.taps = h.shape[2]
-        self.nfft = 1 << max(15, (2 * self.taps - 1).bit_length())
-        self.block = self.nfft - self.taps + 1
-        self.H = np.fft.rfft(h, self.nfft, axis=2).astype(np.complex64)
-        self.tail = np.zeros((self.taps - 1, 2), np.float32)
-
-    def process(self, x: np.ndarray) -> np.ndarray:
-        """x: (n ≤ block, 2) → (n, 2); il resto va in self.tail."""
-        n = len(x)
-        X = np.fft.rfft(x.T, self.nfft, axis=1)
-        H = self.H
-        Y = np.stack((X[0] * H[0, 0] + X[1] * H[1, 0], X[0] * H[0, 1] + X[1] * H[1, 1]))
-        y = np.fft.irfft(Y, self.nfft, axis=1)[:, : n + self.taps - 1].T
-        y[: self.taps - 1] += self.tail
-        self.tail = y[n:].copy()
-        return y[:n]
+def tail_send(scene: Scene) -> float:
+    """Quanto di ogni canale di un suono entra nella coda dell'ambiente."""
+    s = scene.normalized()
+    return ROOMS[s.room].tail / math.sqrt(2.0) * (0.6 if s.behind else 1.0)
 
 
 def _soft_clip(y: np.ndarray) -> np.ndarray:
@@ -348,232 +322,170 @@ def _soft_clip(y: np.ndarray) -> np.ndarray:
     return y
 
 
-# ---------------------------------------------------------------- file
+# ---------------------------------------------------------------- in diretta
 
-class _Stop(Exception):
-    pass
+class LiveConvolver:
+    """Convoluzione in diretta a blocchi uguali (overlap-save partizionato):
+    il ritardo è di un blocco, per quanto lungo sia il filtro. Un filtro nuovo
+    entra con una dissolvenza lunga un blocco, così spostare un suono non fa
+    clic."""
 
+    def __init__(self, inputs: int, outputs: int, block: int):
+        self.inputs, self.outputs, self.block = inputs, outputs, block
+        self._prev = np.zeros((inputs, block), np.float32)
+        # spettri degli ultimi blocchi d'ingresso, dal più recente
+        self._fdl = np.zeros((1, inputs, block + 1), np.complex64)
+        self._H: np.ndarray | None = None
+        self._H_old: np.ndarray | None = None
+        self._fading = False
+        self._ramp = (np.arange(block, dtype=np.float32) / block)[np.newaxis, :]
 
-_APP = None
+    def set_filter(self, h: np.ndarray | None) -> None:
+        """h: (ingressi, uscite, campioni); None è il silenzio."""
+        H = None
+        if h is not None:
+            b = self.block
+            parts = max(1, -(-h.shape[2] // b))
+            hp = np.zeros((self.inputs, self.outputs, parts * b), np.float32)
+            hp[:, :, : h.shape[2]] = h
+            hp = hp.reshape(self.inputs, self.outputs, parts, b).transpose(2, 0, 1, 3)
+            H = np.fft.rfft(hp, 2 * b, axis=3).astype(np.complex64)
+            if parts > len(self._fdl):
+                more = np.zeros((parts - len(self._fdl), self.inputs, b + 1), np.complex64)
+                self._fdl = np.concatenate((self._fdl, more))
+        if not self._fading:   # sfuma da quello che si sentiva davvero
+            self._H_old, self._fading = self._H, True
+        self._H = H
 
+    def _out(self, H: np.ndarray | None) -> np.ndarray | None:
+        if H is None:
+            return None
+        Y = np.einsum("pif,piof->of", self._fdl[: H.shape[0]], H)
+        return np.fft.irfft(Y, 2 * self.block, axis=1)[:, self.block:]
 
-def _qt_app():
-    """L'applicazione Qt che serve a decoder e player (quella di Cove, se c'è)."""
-    global _APP
-    from PySide6.QtCore import QCoreApplication
-    _APP = QCoreApplication.instance() or QCoreApplication([sys.argv[0]])
-    return _APP
-
-
-def duration_ms(src: Path) -> int:
-    """Durata del file (0 se non si sa), letta da QMediaPlayer."""
-    from PySide6.QtCore import QEventLoop, QTimer, QUrl
-    from PySide6.QtMultimedia import QMediaPlayer
-    _qt_app()
-    player = QMediaPlayer()
-    loop = QEventLoop()
-    timer = QTimer()
-    timer.setSingleShot(True)
-    timer.timeout.connect(loop.quit)
-
-    def status(st) -> None:
-        if st in (QMediaPlayer.LoadedMedia, QMediaPlayer.InvalidMedia):
-            loop.quit()
-    player.mediaStatusChanged.connect(status)
-    player.setSource(QUrl.fromLocalFile(str(src)))
-    if player.mediaStatus() not in (QMediaPlayer.LoadedMedia, QMediaPlayer.InvalidMedia):
-        timer.start(10000)
-        loop.exec()
-        timer.stop()
-    ms = max(0, player.duration())
-    player.setSource(QUrl())
-    return ms
-
-
-def decode(src: Path, on_chunk) -> None:
-    """Decodifica src a 48 kHz stereo float, un pezzo alla volta: on_chunk riceve
-    array (n, 2) suoi e può sollevare _Stop per fermarsi prima della fine."""
-    from PySide6.QtCore import QEventLoop, QUrl
-    from PySide6.QtMultimedia import QAudioDecoder, QAudioFormat
-    _qt_app()
-    dec = QAudioDecoder()
-    fmt = QAudioFormat()
-    fmt.setSampleRate(SR)
-    fmt.setChannelCount(2)
-    fmt.setSampleFormat(QAudioFormat.Float)
-    dec.setAudioFormat(fmt)
-    loop = QEventLoop()
-    problems: list[BaseException] = []
-
-    def ready() -> None:
-        try:
-            while dec.bufferAvailable():
-                b = dec.read()
-                if not b.isValid():
-                    break
-                on_chunk(np.frombuffer(b.constData(), dtype=np.float32).reshape(-1, 2).copy())
-        except _Stop:
-            dec.stop()
-            loop.quit()
-        except BaseException as e:   # un errore nello slot non deve perdersi
-            problems.append(e)
-            dec.stop()
-            loop.quit()
-
-    def failed(*_) -> None:
-        problems.append(RuntimeError(dec.errorString() or "il file non si decodifica"))
-        loop.quit()
-
-    dec.bufferReady.connect(ready)
-    dec.finished.connect(loop.quit)
-    dec.error.connect(failed)
-    dec.setSource(QUrl.fromLocalFile(str(src)))
-    dec.start()
-    loop.exec()
-    if not problems:
-        ready()   # gli ultimi pezzi arrivati con finished
-    if problems:
-        raise problems[0]
+    def process(self, x: np.ndarray) -> np.ndarray:
+        """x: (blocco, ingressi) → (blocco, uscite)."""
+        xt = np.ascontiguousarray(x.T, dtype=np.float32)
+        X = np.fft.rfft(np.concatenate((self._prev, xt), axis=1), axis=1)
+        self._prev = xt
+        self._fdl = np.roll(self._fdl, 1, axis=0)
+        self._fdl[0] = X
+        y = self._out(self._H)
+        if self._fading:
+            old = self._out(self._H_old)
+            self._fading, self._H_old = False, None
+            if old is not None and y is not None:
+                y = old + (y - old) * self._ramp
+            elif old is not None:
+                y = old * (1.0 - self._ramp)
+            elif y is not None:
+                y = y * self._ramp
+        if y is None:
+            return np.zeros((self.block, self.outputs), np.float32)
+        return y.T.astype(np.float32, copy=False)
 
 
-class _Render:
-    """Stato di render(): ingresso a blocchi, uscita con l'inizio tenuto da parte."""
+class _Source:
+    """Un suono in 3D: l'audio in attesa, il suo filtro, il suo volume."""
 
-    def __init__(self, conv: Convolver, out, limit: int, total: int, progress):
-        self.conv, self.out = conv, out
-        self.limit, self.total, self.progress = limit, total, progress
-        self.pending: list[np.ndarray] = []
-        self.pending_n = 0
-        self.frames = 0
-        self.held: list[np.ndarray] = []
-        self.held_n = 0
-        self.last_pct = -1.0
-
-    def feed(self, a: np.ndarray) -> None:
-        if self.limit and self.frames + len(a) >= self.limit:
-            a = a[: self.limit - self.frames]
-        self.pending.append(a)
-        self.pending_n += len(a)
-        self.frames += len(a)
-        while self.pending_n >= self.conv.block:
-            x = np.concatenate(self.pending)
-            self.pending = [x[self.conv.block:]] if len(x) > self.conv.block else []
-            self.pending_n = len(x) - self.conv.block
-            self.emit(self.conv.process(x[: self.conv.block]))
-        if self.progress and self.total:
-            pct = min(99.9, 100.0 * self.frames / self.total)
-            if pct - self.last_pct >= 0.5:
-                self.last_pct = pct
-                self.progress(pct)
-        if self.limit and self.frames >= self.limit:
-            raise _Stop
-
-    def emit(self, y: np.ndarray) -> None:
-        hold = self.conv.taps   # l'inizio aspetta la coda della fine
-        if self.held_n < hold:
-            k = min(hold - self.held_n, len(y))
-            self.held.append(y[:k])
-            self.held_n += k
-            y = y[k:]
-        if len(y):
-            self.out.write(_soft_clip(y))
-
-    def finish(self) -> None:
-        if self.pending_n:
-            self.emit(self.conv.process(np.concatenate(self.pending)))
-            self.pending, self.pending_n = [], 0
-        if not self.frames:
-            raise RuntimeError("Il file non contiene audio")
-        head = np.concatenate(self.held)
-        tail = self.conv.tail
-        for k in range(0, len(tail), len(head)):   # più giri solo se il file è più corto dei filtri
-            seg = tail[k: k + len(head)]
-            head[: len(seg)] += seg
-        self.out.write(_soft_clip(head))
+    def __init__(self, block: int):
+        self.conv = LiveConvolver(2, 2, block)
+        self.parts: list[np.ndarray] = []
+        self.n = 0
+        self.ready = False    # abbastanza audio in attesa per partire senza buchi
+        self.gain = 0.0
+        self.target = 0.0
+        self.send = 0.0
+        self.scene: Scene | None = None
 
 
-def render(src: Path, dst: Path, scene: Scene, progress=None, seconds: float = 0.0,
-           hrtf: Hrtf | None = None) -> dict:
-    """Scrive in dst (Ogg Opus) la versione 3D di src. seconds > 0: solo l'inizio,
-    per provare. Ritorna qualche numero sul lavoro fatto."""
-    import soundfile as sf
+class LiveMix:
+    """I suoni in 3D sommati in diretta, un blocco alla volta. L'audio di ogni
+    suono entra con push() mentre il suo player suona; next_block() restituisce
+    lo stereo da mandare in cuffia."""
 
-    t0 = time.perf_counter()
-    h = design(scene, hrtf or Hrtf())
-    conv = Convolver(h)
-    limit = int(seconds * SR) if seconds > 0 else 0
-    total = limit or duration_ms(src) * SR // 1000
-    tmp = dst.with_name(dst.name + ".part")
-    try:
-        with sf.SoundFile(tmp, "w", SR, 2, format="OGG", subtype="OPUS",
-                          compression_level=OPUS_LEVEL) as out:
-            r = _Render(conv, out, limit, total, progress)
-            decode(src, r.feed)
-            r.finish()
-        os.replace(tmp, dst)
-    finally:
-        if tmp.exists():
-            tmp.unlink()
-    elapsed = time.perf_counter() - t0
-    # offset_ms: il punto t del file 3D corrisponde a t + offset_ms dell'originale
-    return {"seconds": r.frames / SR, "elapsed": elapsed, "filter_s": conv.taps / SR,
-            "offset_ms": round(conv.taps * 1000 / SR),
-            "speed": r.frames / SR / max(elapsed, 1e-6), "bytes": dst.stat().st_size}
+    MAX_WAIT = SR // 2   # audio in attesa oltre mezzo secondo: si butta il più vecchio
 
+    def __init__(self, block: int = 2048, hrtf: Hrtf | None = None):
+        self.block = block
+        self.hrtf = hrtf or Hrtf()
+        self.room = "nessuno"
+        self.sources: dict[str, _Source] = {}
+        self.tail = LiveConvolver(1, 2, block)
 
-# ---------------------------------------------------------------- riga di comando
+    def add(self, key: str, scene: Scene) -> None:
+        if key not in self.sources:
+            self.sources[key] = _Source(self.block)
+        self.set_scene(key, scene)
 
-def _lower_priority() -> None:
-    """Preparare un file lungo occupa un processore per minuti: con priorità
-    bassa non toglie tempo all'audio che sta suonando."""
-    try:
-        if sys.platform == "win32":
-            import ctypes
-            k32 = ctypes.windll.kernel32
-            k32.GetCurrentProcess.restype = ctypes.c_void_p
-            k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)   # BELOW_NORMAL
-        else:
-            os.nice(10)
-    except Exception:
-        pass
+    def remove(self, key: str) -> None:
+        self.sources.pop(key, None)
 
+    def set_scene(self, key: str, scene: Scene) -> None:
+        """Rifà i filtri del suono (pochi millisecondi); si sentono dal blocco dopo."""
+        src = self.sources.get(key)
+        if src is None:
+            return
+        s = Scene(**{**asdict(scene.normalized()), "room": self.room})
+        src.scene = s
+        src.conv.set_filter(design(s, self.hrtf, with_tail=False))
+        src.send = tail_send(s)
 
-def main(argv: list[str] | None = None) -> int:
-    p = argparse.ArgumentParser(description="Versione 3D di un suono per l'ascolto in cuffia.")
-    p.add_argument("src", type=Path)
-    p.add_argument("dst", type=Path)
-    p.add_argument("--theta", type=float, default=0.0, help="gradi: 0 davanti, positivi a destra")
-    p.add_argument("--dist", type=float, default=2.0, help="metri (0,5–5)")
-    p.add_argument("--width", type=float, default=0.0, help="0 un punto, 1 tutto intorno")
-    p.add_argument("--elev", type=float, default=0.0, help="gradi sopra le orecchie")
-    p.add_argument("--room", choices=sorted(ROOMS), default="nessuno")
-    p.add_argument("--behind", action="store_true", help="dietro una finestra")
-    p.add_argument("--seconds", type=float, default=0.0, help="solo i primi N secondi")
-    p.add_argument("--progress", action="store_true", help=f"righe {PROGRESS_TAG}percentuale")
-    a = p.parse_args(argv)
-    # Qt descrive ogni file che apre con FFmpeg: qui non serve. Il backend
-    # FFmpeg è quello di Cove: legge Opus e WebM senza i codec del sistema.
-    os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false")
-    os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
-    _lower_priority()
+    def set_room(self, room: str, tail: np.ndarray | None) -> None:
+        """Cambia ambiente per tutti; tail è room_tail(room), fatta prima."""
+        self.room = room if room in ROOMS else "nessuno"
+        self.tail.set_filter(None if tail is None else tail[np.newaxis].astype(np.float32))
+        for key, src in self.sources.items():
+            if src.scene is not None:
+                self.set_scene(key, src.scene)
 
-    scene = Scene(a.theta, a.dist, a.width, a.elev, a.room, a.behind)
+    def set_gain(self, key: str, gain: float) -> None:
+        src = self.sources.get(key)
+        if src is not None:
+            src.target = float(gain)
 
-    def progress(pct: float) -> None:
-        print(f"{PROGRESS_TAG}{pct:.1f}", flush=True)
+    def push(self, key: str, audio: np.ndarray) -> None:
+        """audio: (campioni, 2) float32 a 48 kHz."""
+        src = self.sources.get(key)
+        if src is None:
+            return
+        src.parts.append(audio)
+        src.n += len(audio)
+        if src.n > self.MAX_WAIT:   # il calcolo era rimasto indietro: si riparte vicini
+            x = np.concatenate(src.parts)[-2 * self.block:]
+            src.parts, src.n = [x], len(x)
 
-    try:
-        st = render(a.src, a.dst, scene, progress if a.progress else None, a.seconds)
-    except Exception as e:
-        print(f"Errore: {e}", file=sys.stderr)
-        return 1
-    if a.progress:   # per Cove: com'è andata, in una riga
-        print(f"{DONE_TAG}{json.dumps(st)}", flush=True)
-    print(f"{a.dst.name}: {st['seconds'] / 60:.1f} min di audio in {st['elapsed']:.1f} s "
-          f"({st['speed']:.0f}x), filtri {st['filter_s']:.2f} s, {st['bytes'] / 1e6:.1f} MB")
-    return 0
+    def _pull(self, src: _Source) -> np.ndarray | None:
+        b = self.block
+        if not src.ready:
+            if src.n < 2 * b:
+                return None
+            src.ready = True
+        if src.n < b:   # rimasto senza: aspetta di nuovo un po' di margine
+            src.ready = False
+            return None
+        x = src.parts[0] if len(src.parts) == 1 else np.concatenate(src.parts)
+        src.parts = [x[b:]] if len(x) > b else []
+        src.n = len(x) - b
+        return x[:b]
 
-
-if __name__ == "__main__":
-    sys.exit(main())
+    def next_block(self) -> np.ndarray:
+        """Il prossimo blocco (blocco, 2) float32."""
+        b = self.block
+        out = np.zeros((b, 2), np.float32)
+        send = np.zeros((b, 1), np.float32)
+        for src in self.sources.values():
+            x = self._pull(src)
+            if x is None:
+                x = np.zeros((b, 2), np.float32)
+            if src.gain != src.target:   # volume nuovo senza scalini
+                x = x * np.linspace(src.gain, src.target, b, endpoint=False,
+                                    dtype=np.float32)[:, np.newaxis]
+                src.gain = src.target
+            elif src.gain != 1.0:
+                x = x * np.float32(src.gain)
+            out += src.conv.process(x)
+            if src.send:
+                send[:, 0] += (x[:, 0] + x[:, 1]) * np.float32(src.send)
+        out += self.tail.process(send)
+        return _soft_clip(out)

@@ -32,13 +32,9 @@ PY_VER = "3.14.8"
 EMBED_SHA256 = "a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310"
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-amd64.zip"
 
-# Versione 3D dei suoni (spatial.py): calcolo con la FFT e scrittura in Opus.
-# soundfile porta con sé libsndfile; cffi e pycparser sono sue dipendenze.
+# 3D in cuffia (spatial.py): i filtri si calcolano con la FFT di numpy
 SPATIAL_REQS = [
     "numpy==2.5.4",
-    "soundfile==0.14.0",
-    "cffi==2.1.1",
-    "pycparser==3.12",
 ]
 
 # Pacchetti runtime a versione esatta, dipendenze comprese: cambiarle è un
