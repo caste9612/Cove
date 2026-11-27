@@ -1,5 +1,7 @@
 PySide6>=6.6
 yt-dlp>=2024.0
+numpy>=2.0
+soundfile>=0.13
 winrt-Windows.Media.Playback>=3.2,<4; sys_platform == "win32"
 winrt-Windows.Media>=3.2,<4; sys_platform == "win32"
 winrt-Windows.Foundation>=3.2,<4; sys_platform == "win32"

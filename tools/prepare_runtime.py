@@ -32,6 +32,15 @@ PY_VER = "3.14.8"
 EMBED_SHA256 = "a93abe456ab01bd96d7a085b3cdb6566b3063f4241360d114142fbdb07f0a310"
 EMBED_URL = f"https://www.python.org/ftp/python/{PY_VER}/python-{PY_VER}-embed-amd64.zip"
 
+# Versione 3D dei suoni (spatial.py): calcolo con la FFT e scrittura in Opus.
+# soundfile porta con sé libsndfile; cffi e pycparser sono sue dipendenze.
+SPATIAL_REQS = [
+    "numpy==2.5.4",
+    "soundfile==0.14.0",
+    "cffi==2.1.1",
+    "pycparser==3.12",
+]
+
 # Pacchetti runtime a versione esatta, dipendenze comprese: cambiarle è un
 # aggiornamento voluto. yt-dlp no: conviene l'ultimo al momento della build,
 # e comunque Cove lo aggiorna da sé da PyPI (ytdlp/ accanto all'app).
@@ -44,6 +53,7 @@ RUNTIME_REQS = [
     "winrt-Windows.Foundation==3.2.1",
     "winrt-runtime==3.2.1",
     "typing_extensions==4.16.0",
+    *SPATIAL_REQS,
 ]
 
 # Pacchetti / cartelle da rimuovere dopo l'install per ridurre dimensione
@@ -59,6 +69,10 @@ PRUNE_DIRS = [
     # importa _distutils_hack: senza setuptools darebbe un errore a ogni avvio
     "distutils-precedence.pth",
 ]
+
+# numpy: a Cove serve il calcolo, non test, f2py e intestazioni C
+PRUNE_NUMPY = ["tests", "*/tests", "*/*/tests", "f2py", "_core/include", "_core/lib",
+               "random/_examples", "_pyinstaller"]
 
 PRUNE_QT_MODULES = [
     "Qt63D*", "Qt6Bluetooth*", "Qt6Charts*", "Qt6Concurrent*", "Qt6Data*",
@@ -110,6 +124,7 @@ LINUX_RUNTIME_REQS = [
     "yt-dlp",
     # Controlli multimediali (MPRIS su D-Bus) per i tasti Play/Pausa
     "dbus-fast==5.2.0",
+    *SPATIAL_REQS,
 ]
 
 # Moduli Python di PySide6 che Cove importa: gli altri si tolgono, e con loro
@@ -208,6 +223,9 @@ def prune() -> None:
     for pat in PRUNE_DIRS:
         for p in site_pkgs.glob(pat):
             _remove(p)
+    for pat in PRUNE_NUMPY:
+        for p in (site_pkgs / "numpy").glob(pat):
+            _remove(p)
     for pat in PRUNE_QT_MODULES + PRUNE_PYSIDE_DEV:
         for p in pyside.glob(pat):
             _remove(p)
@@ -287,6 +305,9 @@ def prune_linux() -> None:
     site_pkgs = _site_packages_linux()
     for pat in PRUNE_DIRS:
         for p in site_pkgs.glob(pat):
+            _remove(p)
+    for pat in PRUNE_NUMPY:
+        for p in (site_pkgs / "numpy").glob(pat):
             _remove(p)
 
     # PySide6: solo i moduli usati, poi le librerie Qt che servono a loro e

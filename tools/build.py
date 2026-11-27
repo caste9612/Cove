@@ -5,11 +5,11 @@ Windows:
   runtime/pythonw.exe app.py. Nessun bug DLL conflitti.
 - runtime/  contiene il Python embedded ufficiale + PySide6 + yt-dlp
   (preparato in cartella runtime/ del repo).
-- app.py, icon.ico, audio/ stanno accanto a Cove.exe.
+- app.py, spatial.py, data/, icon.ico, audio/ stanno accanto a Cove.exe.
 
 Linux (AppImage):
 - dist/Cove.AppDir con AppRun (script che lancia runtime/bin/python3 app.py),
-  cove.desktop, l'icona, app.py, mpris.py, audio/ e runtime/ (Python di
+  cove.desktop, l'icona, app.py, mpris.py, spatial.py, data/, audio/ e runtime/ (Python di
   python-build-standalone + PySide6 + yt-dlp + dbus-fast).
 - appimagetool (versione e hash fissati) lo impacchetta in un solo file.
 
@@ -118,6 +118,8 @@ def build_launcher() -> None:
 def copy_payload() -> None:
     items = [
         ("app.py", DIST / "app.py"),
+        ("spatial.py", DIST / "spatial.py"),
+        ("data", DIST / "data"),
         ("icon.ico", DIST / "icon.ico"),
         ("audio", DIST / "audio"),
         ("runtime", DIST / "runtime"),
@@ -163,7 +165,7 @@ def _download_pinned(url: str, sha256: str, name: str) -> Path:
 
 def build_appdir() -> None:
     APPDIR.mkdir(parents=True, exist_ok=True)
-    for src_rel in ("app.py", "mpris.py", "icon.png", "audio", "runtime"):
+    for src_rel in ("app.py", "mpris.py", "spatial.py", "data", "icon.png", "audio", "runtime"):
         src, dst = ROOT / src_rel, APPDIR / src_rel
         if src.is_dir():
             shutil.copytree(src, dst, symlinks=True, dirs_exist_ok=True)
@@ -180,7 +182,7 @@ def build_appdir() -> None:
     # ricompilerebbe tutto a ogni avvio. Li prepariamo qui.
     py = APPDIR / "runtime" / "bin" / "python3"
     run([str(py), "-I", "-m", "compileall", "-q", "-j", "0",
-         str(APPDIR / "runtime" / "lib"), str(APPDIR / "mpris.py")])
+         str(APPDIR / "runtime" / "lib"), str(APPDIR / "mpris.py"), str(APPDIR / "spatial.py")])
 
 
 def appimage() -> Path:
@@ -225,7 +227,7 @@ def main() -> None:
         clean()
     print("\n[1] Launcher Cove.exe...")
     build_launcher()
-    print("\n[2] Copia payload (runtime, app.py, audio, icon)...")
+    print("\n[2] Copia payload (runtime, app.py, spatial.py, data, audio, icon)...")
     copy_payload()
     if args.installer:
         print("\n[3] Inno Setup installer...")
