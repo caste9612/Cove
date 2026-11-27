@@ -16,6 +16,10 @@ IS_WIN = sys.platform == "win32"
 # Cartella dell'app: quella di app.py (su Windows Cove.exe avvia
 # runtime\pythonw.exe app.py, su Linux l'AppRun dell'AppImage fa lo stesso)
 APP_DIR = Path(__file__).resolve().parent
+# Il Python incluso (runtime\python3xx._pth) non mette la cartella dello
+# script in sys.path: senza questa riga spatial.py non si trova.
+if str(APP_DIR) not in sys.path:
+    sys.path.append(str(APP_DIR))
 
 
 def _data_dir() -> Path:
@@ -1519,8 +1523,8 @@ class Mixer(QObject):
 
     def _route(self, key: str, instant: bool = False) -> None:
         t = self._tracks.get(key)
-        if t is not None and not t.set_spatial(self._active_scene(key), instant):
-            print(f"[3d] {key}: resta senza 3D ({self.engine.error})", file=sys.stderr)
+        if t is not None:
+            t.set_spatial(self._active_scene(key), instant)   # se il 3D manca, l'errore è già nel log
         moving = any(self.is_spatial(k) and (self._active_scene(k) or {}).get("moving")
                      for k in self._tracks)
         if moving and not self._orbit.isActive():
