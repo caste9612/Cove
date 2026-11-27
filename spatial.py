@@ -22,12 +22,13 @@ all'inizio, così il suono ripetuto non ha stacchi. Per scrivere il file in un
 solo passaggio l'uscita è ruotata della lunghezza dei filtri (al massimo
 qualche secondo): per un suono d'ambiente in ripetizione non cambia nulla.
 
-Da riga di comando (Cove lo lancerà in un processo a parte):
+Cove lo lancia in un processo a parte, uno alla volta; a mano:
     python spatial.py ORIGINALE DESTINAZIONE.opus --theta -30 --dist 1.5 --room baita
 """
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import sys
@@ -46,6 +47,7 @@ EAR_HEIGHT = 1.2          # m, seduti
 MIN_DIST, MAX_DIST = 0.5, 5.0
 OPUS_LEVEL = 0.7          # compression_level di libsndfile: circa 160 kbps in stereo
 PROGRESS_TAG = "COVE-3D|"
+DONE_TAG = "COVE-3D-DONE|"
 
 # Copie dello stesso suono in un suono largo: ognuna passa per un suo filtro
 # a impulsi sparsi (rumore "velvet") lungo questi millisecondi. Così non si
@@ -513,11 +515,29 @@ def render(src: Path, dst: Path, scene: Scene, progress=None, seconds: float = 0
         if tmp.exists():
             tmp.unlink()
     elapsed = time.perf_counter() - t0
+    # offset_ms: il punto t del file 3D corrisponde a t + offset_ms dell'originale
     return {"seconds": r.frames / SR, "elapsed": elapsed, "filter_s": conv.taps / SR,
+            "offset_ms": round(conv.taps * 1000 / SR),
             "speed": r.frames / SR / max(elapsed, 1e-6), "bytes": dst.stat().st_size}
 
 
 # ---------------------------------------------------------------- riga di comando
+
+def _lower_priority() -> None:
+    """Preparare un file lungo occupa un processore per minuti: con priorità
+    bassa non toglie tempo all'audio che sta suonando."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+            k32 = ctypes.windll.kernel32
+            k32.GetCurrentProcess.restype = ctypes.c_void_p
+            k32.SetPriorityClass.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+            k32.SetPriorityClass(k32.GetCurrentProcess(), 0x4000)   # BELOW_NORMAL
+        else:
+            os.nice(10)
+    except Exception:
+        pass
+
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="Versione 3D di un suono per l'ascolto in cuffia.")
@@ -532,8 +552,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--seconds", type=float, default=0.0, help="solo i primi N secondi")
     p.add_argument("--progress", action="store_true", help=f"righe {PROGRESS_TAG}percentuale")
     a = p.parse_args(argv)
-    # Qt descrive ogni file che apre con FFmpeg: qui non serve
+    # Qt descrive ogni file che apre con FFmpeg: qui non serve. Il backend
+    # FFmpeg è quello di Cove: legge Opus e WebM senza i codec del sistema.
     os.environ.setdefault("QT_LOGGING_RULES", "qt.multimedia.ffmpeg*=false")
+    os.environ.setdefault("QT_MEDIA_BACKEND", "ffmpeg")
+    _lower_priority()
 
     scene = Scene(a.theta, a.dist, a.width, a.elev, a.room, a.behind)
 
@@ -545,6 +568,8 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:
         print(f"Errore: {e}", file=sys.stderr)
         return 1
+    if a.progress:   # per Cove: com'è andata, in una riga
+        print(f"{DONE_TAG}{json.dumps(st)}", flush=True)
     print(f"{a.dst.name}: {st['seconds'] / 60:.1f} min di audio in {st['elapsed']:.1f} s "
           f"({st['speed']:.0f}x), filtri {st['filter_s']:.2f} s, {st['bytes'] / 1e6:.1f} MB")
     return 0
