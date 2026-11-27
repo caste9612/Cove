@@ -1499,12 +1499,17 @@ class Mixer(QObject):
         else:
             self.config.spatial[key] = scene_of(scene)
         self._orbit_theta.pop(key, None)   # chi si muove riparte da qui
-        self._save_timer.start()
-        self._route(key)
+        if scene is not None and not self.config.spatial_on:
+            # chi sposta un suono vuole sentirlo: si esce dal confronto «Senza 3D»
+            self.set_spatial_on(True)
+        else:
+            self._save_timer.start()
+            self._route(key)
         self.spatial_changed.emit(key)
 
     def set_spatial_on(self, on: bool) -> None:
         """Tutto il mix in 3D, o tutto senza (per confrontare)."""
+        print(f"[3d] {'acceso' if on else 'spento'}", file=sys.stderr)
         self.config.spatial_on = on
         self.config.save()
         for key in list(self._tracks):
