@@ -81,6 +81,7 @@ import hashlib
 import importlib.metadata
 import io
 import json
+import math
 import operator
 import re
 import shutil
@@ -98,7 +99,7 @@ from PySide6.QtCore import (
     QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QDesktopServices, QGuiApplication, QIcon, QPainter,
+    QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter,
     QPainterPath, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
@@ -177,6 +178,10 @@ class Config:
     # suoni inclusi tolti dalla libreria (nomi file): non si cancellano, si
     # nascondono, e «Ripristina suoni inclusi» li rimette
     hidden_builtins: list[str] = field(default_factory=list)
+    # versione 3D dei suoni: path_key → scena (theta, dist, width, elev, room,
+    # behind) e file preparato in SPATIAL_DIR (file, offset_ms)
+    spatial: dict[str, dict] = field(default_factory=dict)
+    spatial_on: bool = True   # False: tutto il mix con gli originali, per confrontare
 
     @classmethod
     def load(cls) -> "Config":
@@ -198,6 +203,9 @@ class Config:
                     welcomed=bool(data.get("welcomed", False)),
                     hidden_builtins=[str(n) for n in data.get("hidden_builtins", [])
                                      if n in BUILTIN_SOUNDS],
+                    spatial={str(k): v for k, v in (data.get("spatial") or {}).items()
+                             if isinstance(v, dict)},
+                    spatial_on=bool(data.get("spatial_on", True)),
                 )
             except Exception:
                 pass
@@ -207,7 +215,8 @@ class Config:
         data = {"download_dir": str(self.download_dir), "loop": self.loop,
                 "volume": self.volume, "mix": self.mix, "track_volumes": self.track_volumes,
                 "panel_corner": self.panel_corner, "welcomed": self.welcomed,
-                "hidden_builtins": self.hidden_builtins}
+                "hidden_builtins": self.hidden_builtins,
+                "spatial": self.spatial, "spatial_on": self.spatial_on}
         try:
             CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False),
                                    encoding="utf-8")
@@ -663,6 +672,355 @@ class Download(QObject):
             self.finished.emit(self.row_id, "", False, "impossibile avviare yt-dlp")
 
 
+# ============================ Versione 3D ============================
+
+# spatial.py prepara da un suono un file nuovo, binaurale: in cuffia arriva da
+# una direzione, da una distanza e dentro un ambiente. Gira in un processo
+# figlio, uno alla volta e a priorità bassa, perché un file di ore richiede
+# minuti. I file pronti stanno in SPATIAL_DIR e l'originale non si tocca: il
+# mix suona la versione 3D al suo posto finché config.spatial_on è acceso.
+
+SPATIAL_DIR = DATA_DIR / "3d"
+SPATIAL_SCRIPT = APP_DIR / "spatial.py"
+_SPATIAL_PROGRESS = "COVE-3D|"
+_SPATIAL_DONE = "COVE-3D-DONE|"
+SPATIAL_ROOMS = (   # id per spatial.py, nome, cosa si sente
+    ("nessuno", "Nessuno", "Solo il suono, senza echi."),
+    ("stanza", "Stanza", "Una stanza piccola: riflessioni corte e vicine."),
+    ("baita", "Baita", "Pareti di legno: un'eco calda e breve."),
+    ("sala", "Sala", "Uno spazio grande e alto: l'eco dura quasi tre secondi."),
+    ("aperto", "Aperto", "All'aperto: solo un riflesso dal terreno."),
+)
+SPATIAL_HEIGHTS = ((-30, "Sotto"), (0, "Alla pari"), (30, "Sopra"))
+SCENE_COLORS = ("#ff8a3d", "#72b4ff", "#f0cf6a", "#b8a0ff", "#8ad3c7", "#a3d67e", "#ff92b9")
+
+
+def scene_of(d: dict) -> dict:
+    """Solo i campi della scena, con i tipi giusti e nei limiti di spatial.py,
+    arrotondati: due scene uguali a occhio sono uguali anche qui."""
+    def num(name: str, default: float, lo: float, hi: float) -> float:
+        try:
+            v = float(d.get(name, default))
+        except (TypeError, ValueError):
+            v = default
+        return min(hi, max(lo, v))
+    theta = (num("theta", 0, -720, 720) + 180) % 360 - 180
+    room = d.get("room")
+    return {"theta": int(round(theta)), "dist": round(num("dist", 2, 0.5, 5), 1),
+            "width": round(num("width", 0.25, 0, 1), 2), "elev": int(num("elev", 0, -45, 75)),
+            "room": room if room in {r[0] for r in SPATIAL_ROOMS} else "nessuno",
+            "behind": bool(d.get("behind", False))}
+
+
+def default_scene(index: int, room: str = "nessuno") -> dict:
+    """Dove mettere un suono che non è ancora in 3D: ognuno in un posto suo."""
+    thetas = (-35, 35, 0, -110, 110, 180)
+    return scene_of({"theta": thetas[index % len(thetas)], "dist": 2.0, "width": 0.25,
+                     "room": room})
+
+
+def direction_text(theta: float) -> str:
+    a = round(abs(theta))
+    if a <= 10:
+        return "davanti"
+    if a >= 170:
+        return "dietro"
+    return f"{a}° a {'destra' if theta > 0 else 'sinistra'}"
+
+
+def width_text(width: float) -> str:
+    if width < 0.1:
+        return "un punto"
+    if width < 0.45:
+        return "largo"
+    if width < 0.85:
+        return "molto largo"
+    return "tutto intorno"
+
+
+def scene_text(sc: dict) -> str:
+    where = "tutto intorno" if sc["width"] >= 0.85 else direction_text(sc["theta"])
+    return f"{where} · {sc['dist']:.1f} m".replace(".", ",")
+
+
+def eta_text(seconds: float) -> str:
+    if seconds < 0:
+        return ""
+    if seconds < 60:
+        return "meno di un minuto"
+    m = round(seconds / 60)
+    return "circa 1 minuto" if m == 1 else f"circa {m} minuti"
+
+
+class SpatialJobs(QObject):
+    """Le versioni 3D dei suoni: scene salvate, file pronti e la coda dei file
+    da preparare."""
+
+    progress = Signal(str, float, float)   # key, percentuale, secondi che mancano (-1 non si sa)
+    finished = Signal(str, bool, str)      # key, riuscito, errore ("" se interrotto)
+    changed = Signal(str)                  # key: il file da suonare è cambiato
+    queue_changed = Signal()               # coda o lavoro in corso cambiati
+
+    def __init__(self, config: Config, parent: QObject | None = None):
+        super().__init__(parent)
+        self.config = config
+        self._queue: list[tuple[str, str, dict]] = []   # key, originale, scena
+        self._proc: QProcess | None = None
+        self._job: dict | None = None
+        self._errors: dict[str, str] = {}
+        self._closing = False
+        self._cleanup()
+
+    # ---- stato ----
+
+    def scene(self, key: str) -> dict | None:
+        """La scena della versione 3D (pronta o in preparazione la prima volta)."""
+        entry = self.config.spatial.get(key)
+        return scene_of(entry) if entry else None
+
+    def wanted_scene(self, key: str) -> dict | None:
+        """La scena chiesta per ultima: in coda, in preparazione o già pronta."""
+        for k, _path, sc in reversed(self._queue):
+            if k == key:
+                return sc
+        if self._job and self._job["key"] == key:
+            return self._job["scene"]
+        return self.scene(key)
+
+    def ready_file(self, key: str) -> Path | None:
+        name = (self.config.spatial.get(key) or {}).get("file")
+        if name and (SPATIAL_DIR / name).is_file():
+            return SPATIAL_DIR / name
+        return None
+
+    def source(self, key: str) -> tuple[str, int]:
+        """Il file da suonare al posto dell'originale ("" = l'originale) e di
+        quanti ms è spostato rispetto a lui."""
+        path = self.ready_file(key) if self.config.spatial_on else None
+        if not path:
+            return "", 0
+        return str(path), int(self.config.spatial[key].get("offset_ms", 0))
+
+    def any_ready(self) -> bool:
+        return any(self.ready_file(k) for k in self.config.spatial)
+
+    def state(self, key: str) -> str:
+        """"running", "queued", "ready" o "none"."""
+        if self._job and self._job["key"] == key:
+            return "running"
+        if any(k == key for k, _p, _s in self._queue):
+            return "queued"
+        return "ready" if self.ready_file(key) else "none"
+
+    def running(self) -> tuple[str, float, float]:
+        """(key, percentuale, secondi che mancano) del file in preparazione."""
+        if not self._job:
+            return "", 0.0, -1.0
+        return self._job["key"], self._job["pct"], self._job["eta"]
+
+    def error(self, key: str) -> str:
+        return self._errors.get(key, "")
+
+    def common_room(self) -> str:
+        """L'ambiente usato più spesso: quello proposto ai suoni nuovi."""
+        rooms = [scene_of(e)["room"] for e in self.config.spatial.values()]
+        return max(set(rooms), key=rooms.count) if rooms else "nessuno"
+
+    # ---- comandi ----
+
+    def request(self, key: str, path: str, scene: dict) -> None:
+        """Prepara (o rifà) la versione 3D di path con questa scena."""
+        self._errors.pop(key, None)
+        self._queue = [q for q in self._queue if q[0] != key]
+        if self._job and self._job["key"] == key:
+            self._kill()   # finito il processo parte quello nuovo
+        self._queue.append((key, path, scene_of(scene)))
+        self.queue_changed.emit()
+        self._next()
+
+    def cancel_running(self) -> None:
+        self._kill()
+
+    def remove(self, key: str) -> None:
+        """Torna all'originale: via scena, file e preparazioni di questo suono."""
+        self._queue = [q for q in self._queue if q[0] != key]
+        if self._job and self._job["key"] == key:
+            self._kill()
+        self._errors.pop(key, None)
+        entry = self.config.spatial.pop(key, None)
+        if entry is not None:
+            self.config.save()
+            self.changed.emit(key)   # prima il mix lascia il file, poi si cancella
+            if entry.get("file"):
+                self._delete_later(SPATIAL_DIR / entry["file"])
+        self.queue_changed.emit()
+
+    def set_enabled(self, on: bool) -> None:
+        """Tutto il mix in 3D o tutto con gli originali (per confrontare)."""
+        if on == self.config.spatial_on:
+            return
+        self.config.spatial_on = on
+        self.config.save()
+        for key in list(self.config.spatial):
+            self.changed.emit(key)
+
+    def shutdown(self) -> None:
+        """All'uscita: niente processi orfani né file a metà."""
+        self._closing = True
+        self._queue.clear()
+        if self._proc and self._proc.state() != QProcess.NotRunning:
+            self._kill()
+            self._proc.waitForFinished(3000)
+
+    # ---- internals ----
+
+    def _cleanup(self) -> None:
+        """All'avvio: via le scene dei file cancellati fuori da Cove (se la loro
+        cartella c'è: un disco staccato non conta) e i file 3D che nessuno usa,
+        anche quelli a metà."""
+        gone = [k for k in self.config.spatial
+                if path_from_key(k).parent.is_dir() and not path_from_key(k).is_file()]
+        for key in gone:
+            del self.config.spatial[key]
+        if gone:
+            self.config.save()
+        used = {e.get("file") for e in self.config.spatial.values()}
+        if SPATIAL_DIR.is_dir():
+            for p in SPATIAL_DIR.iterdir():
+                if p.is_file() and p.name not in used:
+                    self._delete_later(p, tries=0)
+
+    def _delete_later(self, path: Path, tries: int = 10) -> None:
+        """Su Windows un file aperto non si cancella, e il player lo tiene
+        ancora per la dissolvenza: riprova per qualche secondo. Se resta, lo
+        toglie la pulizia al prossimo avvio."""
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            if tries > 0:
+                QTimer.singleShot(1000, lambda: self._delete_later(path, tries - 1))
+
+    def _next(self) -> None:
+        if self._closing or self._job or not self._queue:
+            return
+        key, path, scene = self._queue.pop(0)
+        try:
+            SPATIAL_DIR.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            self._errors[key] = f"cartella non disponibile ({e.strerror or e})"
+            self.finished.emit(key, False, self._errors[key])
+            QTimer.singleShot(0, self._next)
+            return
+        # nome nuovo a ogni preparazione: quella vecchia suona finché c'è la nuova
+        dst = SPATIAL_DIR / f"{hashlib.sha1(key.encode()).hexdigest()[:10]}-{int(time.time() * 1000)}.opus"
+        proc = QProcess(self)
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUTF8", "1")  # i titoli possono contenere qualsiasi carattere
+        proc.setProcessEnvironment(env)
+        self._proc = proc
+        self._job = {"key": key, "path": path, "scene": scene, "dst": dst, "pct": 0.0,
+                     "eta": -1.0, "t0": time.monotonic(), "buf": "", "err": "", "done": None,
+                     "cancelled": False}
+        proc.readyReadStandardOutput.connect(self._read_out)
+        proc.readyReadStandardError.connect(self._read_err)
+        proc.finished.connect(self._on_finished)
+        proc.errorOccurred.connect(self._on_error)
+        args = [str(SPATIAL_SCRIPT), path, str(dst), "--progress",
+                f"--theta={scene['theta']}", f"--dist={scene['dist']}",
+                f"--width={scene['width']}", f"--elev={scene['elev']}", f"--room={scene['room']}"]
+        if scene["behind"]:
+            args.append("--behind")
+        print(f"[3d] {Path(path).name}: {scene}", file=sys.stderr)
+        proc.start(_pythonw(), args)
+        self.queue_changed.emit()
+        self.progress.emit(key, 0.0, -1.0)
+
+    def _kill(self) -> None:
+        if self._job and self._proc:
+            self._job["cancelled"] = True
+            self._proc.kill()
+
+    def _read_out(self, final: bool = False) -> None:
+        job, proc = self._job, self._proc
+        if not job or not proc:
+            return
+        text = job["buf"] + bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+        if final:
+            text += "\n"
+        *lines, job["buf"] = text.split("\n")
+        pct = None
+        for line in lines:
+            line = line.strip()
+            if line.startswith(_SPATIAL_PROGRESS):
+                pct = _num(line[len(_SPATIAL_PROGRESS):])
+            elif line.startswith(_SPATIAL_DONE):
+                try:
+                    job["done"] = json.loads(line[len(_SPATIAL_DONE):])
+                except ValueError:
+                    pass
+            elif line:
+                print(f"[3d] {line}", file=sys.stderr)
+        if pct is not None:
+            elapsed = time.monotonic() - job["t0"]
+            job["pct"] = pct
+            job["eta"] = elapsed * (100.0 - pct) / pct if pct >= 1.0 else -1.0
+            self.progress.emit(job["key"], pct, job["eta"])
+
+    def _read_err(self) -> None:
+        job, proc = self._job, self._proc
+        if not job or not proc:
+            return
+        for line in bytes(proc.readAllStandardError()).decode("utf-8", "replace").splitlines():
+            line = line.strip()
+            if line:
+                print(f"[3d] {line}", file=sys.stderr)
+                if line.startswith("Errore:"):
+                    job["err"] = line[len("Errore:"):].strip()
+
+    def _on_finished(self, code: int, _status) -> None:
+        job, proc = self._job, self._proc
+        if job is None or proc is None:
+            return
+        self._read_out(final=True)
+        self._read_err()
+        self._job, self._proc = None, None
+        proc.deleteLater()
+        key, dst = job["key"], job["dst"]
+        if not job["cancelled"] and code == 0 and dst.is_file():
+            old = (self.config.spatial.get(key) or {}).get("file")
+            entry = dict(job["scene"])
+            entry["file"] = dst.name
+            entry["offset_ms"] = int((job["done"] or {}).get("offset_ms", 0))
+            self.config.spatial[key] = entry
+            self.config.save()
+            self.changed.emit(key)   # il mix passa al file nuovo
+            if old and old != dst.name:
+                self._delete_later(SPATIAL_DIR / old)
+            self.finished.emit(key, True, "")
+        else:
+            for p in (dst, dst.with_name(dst.name + ".part")):
+                self._delete_later(p, tries=3)
+            if job["cancelled"]:
+                self.finished.emit(key, False, "")
+            else:
+                self._errors[key] = job["err"] or f"la preparazione è terminata con codice {code}"
+                self.finished.emit(key, False, self._errors[key])
+        self.queue_changed.emit()
+        self._next()
+
+    def _on_error(self, err) -> None:
+        if err != QProcess.FailedToStart or not self._job:
+            return   # negli altri casi arriva anche finished
+        job, proc = self._job, self._proc
+        self._job, self._proc = None, None
+        if proc:
+            proc.deleteLater()
+        self._errors[job["key"]] = "impossibile avviare la preparazione"
+        self.finished.emit(job["key"], False, self._errors[job["key"]])
+        self.queue_changed.emit()
+        self._next()
+
+
 # ============================ UI: riga della libreria ============================
 
 _SLIDER_QSS = """
@@ -749,6 +1107,7 @@ class DownloadRow(QFrame):
     stato e Annulla e, finito, diventa una riga di libreria."""
 
     open_folder_requested = Signal(str)
+    spatial_requested = Signal(str)       # file_path: apri la scena 3D su questo suono
     toggle_requested = Signal(str)        # file_path: entra/esce dal mix
     volume_requested = Signal(str, int)   # file_path, 0–100
     delete_requested = Signal(str)
@@ -795,6 +1154,14 @@ class DownloadRow(QFrame):
         self.title_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._title_full = initial_title
         top.addWidget(self.title_lbl, 1)
+
+        self.spatial_btn = QPushButton("3D")
+        self.spatial_btn.setCursor(Qt.PointingHandCursor)
+        self.spatial_btn.clicked.connect(lambda: self.spatial_requested.emit(self.file_path))
+        self._spatial_state = ""
+        self.set_spatial_state("none")
+        top.addWidget(self.spatial_btn)
+        top.addSpacing(4)
 
         self.open_btn = QPushButton()
         self.open_btn.setObjectName("icon")
@@ -846,7 +1213,7 @@ class DownloadRow(QFrame):
         if self.is_library:
             self._show_library()
         else:
-            for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_box):
+            for w in (self.spatial_btn, self.open_btn, self.del_btn, self.toggle_btn, self.vol_box):
                 w.hide()
 
     @staticmethod
@@ -857,7 +1224,7 @@ class DownloadRow(QFrame):
     def _show_library(self) -> None:
         for w in (self.progress, self.cancel_btn, self.status_lbl):
             w.hide()
-        for w in (self.open_btn, self.del_btn, self.toggle_btn, self.vol_box):
+        for w in (self.spatial_btn, self.open_btn, self.del_btn, self.toggle_btn, self.vol_box):
             w.show()
         self.del_btn.setToolTip("Elimina file")
 
@@ -917,6 +1284,37 @@ class DownloadRow(QFrame):
         self.vol_slider.blockSignals(False)
         self._show_volume(value)
 
+    # ---- versione 3D ----
+
+    _SPATIAL_QSS = {
+        "none": "color: #c9a98c; background: transparent; border: 1px solid #6e4d34;",
+        "busy": "color: #ffb27a; background: transparent; border: 1px solid #ff8a3d;",
+        "ready": "color: #1a1410; background: #ff8a3d; border: 1px solid #ff8a3d;",
+        "off": "color: #ff8a3d; background: transparent; border: 1px solid #ff8a3d;",
+    }
+
+    def set_spatial_state(self, state: str, pct: float = 0.0) -> None:
+        """"none" senza 3D, "queued" in coda, "running" in preparazione,
+        "ready" pronta, "off" pronta ma il mix suona gli originali."""
+        text = {"queued": "3D…", "running": f"{pct:.0f}%"}.get(state, "3D")
+        tips = {
+            "none": "Metti questo suono in un punto intorno a te (3D in cuffia)",
+            "queued": "Versione 3D in coda",
+            "running": "Preparo la versione 3D",
+            "ready": "Versione 3D pronta: clicca per cambiarla",
+            "off": "Versione 3D pronta, ma ora suonano gli originali",
+        }
+        if (state, text) == self._spatial_state:
+            return
+        self._spatial_state = (state, text)
+        look = self._SPATIAL_QSS["busy" if state in ("queued", "running") else state]
+        self.spatial_btn.setStyleSheet(
+            f"QPushButton {{ {look} border-radius: 9px; padding: 0 6px; font-size: 10px;"
+            " font-weight: 700; min-height: 18px; max-height: 18px; min-width: 24px; }"
+            " QPushButton:hover { border: 1px solid #ffa66b; }")
+        self.spatial_btn.setText(text)
+        self.spatial_btn.setToolTip(tips[state])
+
     # ---- download ----
 
     @Slot(float, str)
@@ -968,10 +1366,14 @@ class Track(QObject):
     FADE_IN_MS = 400   # i preset sono loop senza fade nel file: partirebbero di colpo
     FADE_OUT_MS = 250
 
-    def __init__(self, key: str, path: str, parent: QObject | None = None):
+    def __init__(self, key: str, path: str, source: str = "", offset_ms: int = 0,
+                 parent: QObject | None = None):
         super().__init__(parent)
         self.key = key
-        self.path = path
+        self.path = path                 # l'originale: titolo, volume e chiave sono suoi
+        self.source = source or path     # il file che suona: la versione 3D, se c'è
+        self.offset_ms = offset_ms if source else 0   # 3D al punto t = originale a t + offset
+        self._pending_pos = -1           # posizione da raggiungere a file caricato
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
@@ -987,7 +1389,15 @@ class Track(QObject):
         self.player.playbackStateChanged.connect(self._on_state)
         self.player.mediaStatusChanged.connect(self._on_status)
         self.player.errorOccurred.connect(self._on_error)
-        self.player.setSource(QUrl.fromLocalFile(str(Path(path).resolve())))
+        self.player.setSource(QUrl.fromLocalFile(str(Path(self.source).resolve())))
+
+    def start_at(self, ms: int) -> None:
+        """Sposta la riproduzione a ms, anche se il file non è ancora caricato."""
+        if self.player.mediaStatus() in (QMediaPlayer.LoadedMedia, QMediaPlayer.BufferingMedia,
+                                         QMediaPlayer.BufferedMedia):
+            self.player.setPosition(ms)
+        else:
+            self._pending_pos = ms
 
     def set_loop(self, on: bool) -> None:
         self.player.setLoops(QMediaPlayer.Loops.Infinite if on else QMediaPlayer.Loops.Once)
@@ -1062,6 +1472,10 @@ class Track(QObject):
             self._start_fade(1.0, self.FADE_IN_MS)
 
     def _on_status(self, status) -> None:
+        if self._pending_pos >= 0 and status in (QMediaPlayer.LoadedMedia,
+                                                 QMediaPlayer.BufferedMedia):
+            self.player.setPosition(self._pending_pos)
+            self._pending_pos = -1
         if status == QMediaPlayer.EndOfMedia:
             self.ended.emit(self.key)
 
@@ -1100,7 +1514,16 @@ class Mixer(QObject):
         self._devices = QMediaDevices(self)
         self._devices.audioOutputsChanged.connect(self._follow_default_output)
 
+        # Il file da suonare per un suono: (versione 3D, spostamento in ms), o
+        # ("", 0) per l'originale. Lo imposta il pannello (SpatialJobs.source).
+        self.source_for = lambda key: ("", 0)
+
     # ---- stato ----
+
+    def is_spatial(self, key: str) -> bool:
+        """Il suono suona nella sua versione 3D."""
+        t = self._tracks.get(key)
+        return bool(t and t.source != t.path)
 
     def state(self, key: str) -> str:
         """Stato della riga di key: "off", "paused" o "playing"."""
@@ -1242,15 +1665,45 @@ class Mixer(QObject):
         vol = self.config.track_volumes.get(key, TRACK_VOLUME_DEFAULT)
         return vol / 100.0 * self.config.volume / 100.0
 
-    def _add(self, path: str) -> None:
-        key = path_key(path)
-        t = Track(key, path, self)
+    def _make_track(self, key: str, path: str) -> Track:
+        source, offset = self.source_for(key)
+        t = Track(key, path, source, offset, self)
         t.set_loop(self.config.loop)
         t.set_gain(self._gain(key))
         t.set_muted(self._muted)
         t.ended.connect(self._on_ended)
         t.failed.connect(self._on_failed)
-        self._tracks[key] = t
+        return t
+
+    def _add(self, path: str) -> None:
+        key = path_key(path)
+        self._tracks[key] = self._make_track(key, path)
+
+    def refresh_source(self, key: str) -> None:
+        """Il file da suonare per key è cambiato (versione 3D pronta, tolta,
+        oppure confronto con l'originale): passa al nuovo con una dissolvenza,
+        dallo stesso punto del suono."""
+        old = self._tracks.get(key)
+        if old is None:
+            return
+        source, _offset = self.source_for(key)
+        if (source or old.path) == old.source:
+            return
+        pos, dur = old.player.position(), old.player.duration()
+        new = self._make_track(key, old.path)
+        at = pos + old.offset_ms - new.offset_ms   # stesso punto dell'originale
+        new.start_at(at % dur if dur > 0 else max(0, at))
+        self._tracks[key] = new   # stesso posto nel mix: la chiave c'era già
+        # il vecchio sfuma da solo: i suoi segnali non devono più toccare il mix
+        old.ended.disconnect(self._on_ended)
+        old.failed.disconnect(self._on_failed)
+        if self._paused:
+            old.remove(fade=False)
+        else:
+            new.play()
+            old.remove(fade=True)
+        self.track_state_changed.emit(key)
+        self.changed.emit()
 
     def _remove(self, key: str, fade: bool) -> None:
         t = self._tracks.pop(key, None)
@@ -1312,7 +1765,6 @@ class MixStrip(QWidget):
         self._title_full = Path(self.path).stem
         self.title_lbl = QLabel(self._title_full)
         self.title_lbl.setObjectName("strip")
-        self.title_lbl.setToolTip(Path(self.path).name)
         self.title_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.title_lbl.setMinimumWidth(0)
         self.title_lbl.installEventFilter(self)  # vedi eventFilter
@@ -1343,7 +1795,20 @@ class MixStrip(QWidget):
         bottom.addWidget(vol_box, 2)
         lay.addLayout(bottom)
 
+        self.refresh_title()
         self.update_position()
+
+    def refresh_title(self) -> None:
+        """Il titolo dice anche se il suono suona nella sua versione 3D."""
+        spatial = self.mixer.is_spatial(self.key)
+        self._title_full = Path(self.path).stem + ("  ·  3D" if spatial else "")
+        self.title_lbl.setToolTip(Path(self.path).name + ("\nVersione 3D" if spatial else ""))
+        self._elide_title()
+
+    def _elide_title(self) -> None:
+        fm = self.title_lbl.fontMetrics()
+        self.title_lbl.setText(fm.elidedText(self._title_full, Qt.ElideRight,
+                                             max(40, self.title_lbl.width() - 4)))
 
     def _on_seek_moved(self, value: int) -> None:
         _pos, dur = self.mixer.position(self.key)
@@ -1378,9 +1843,7 @@ class MixStrip(QWidget):
         # anche senza che cambi la striscia: quando compaiono i tempi, a file
         # caricato, e quando cambiano di lunghezza
         if obj is self.title_lbl and event.type() == QEvent.Resize:
-            fm = self.title_lbl.fontMetrics()
-            self.title_lbl.setText(fm.elidedText(self._title_full, Qt.ElideRight,
-                                                 max(40, self.title_lbl.width() - 4)))
+            self._elide_title()
         return super().eventFilter(obj, event)
 
 
@@ -1390,6 +1853,8 @@ class MixerWidget(QFrame):
     generale."""
 
     MAX_STRIPS_VISIBLE = 4   # oltre, le strisce scorrono
+
+    scene_requested = Signal()   # apri la scena 3D del mix
 
     def __init__(self, mixer: Mixer, parent: QWidget | None = None):
         super().__init__(parent)
@@ -1421,6 +1886,13 @@ class MixerWidget(QFrame):
             QScrollBar:vertical { background: transparent; width: 6px; }
             QScrollBar::handle:vertical { background: #6e4d34; border-radius: 3px; }
             QScrollBar::add-line, QScrollBar::sub-line { height: 0; }
+            QPushButton#scene {
+                background: transparent; color: #ff8a3d; border: 1px solid #6e4d34;
+                border-radius: 9px; padding: 0 8px; font-size: 10px; font-weight: 700;
+                min-height: 18px; max-height: 18px;
+            }
+            QPushButton#scene:hover { border: 1px solid #ff8a3d; }
+            QPushButton#scene:disabled { color: #6e4d34; }
         """ + _SLIDER_QSS + _SEEK_QSS)
 
         lay = QVBoxLayout(self)
@@ -1487,6 +1959,12 @@ class MixerWidget(QFrame):
         self._apply_loop_icon(self.mixer.config.loop)
         self.loop_btn.toggled.connect(self._on_loop_toggled)
         ctrl.addWidget(self.loop_btn)
+        self.scene_btn = QPushButton("Scena 3D")
+        self.scene_btn.setObjectName("scene")
+        self.scene_btn.setCursor(Qt.PointingHandCursor)
+        self.scene_btn.setToolTip("Metti i suoni del mix intorno a te, per l'ascolto in cuffia")
+        self.scene_btn.clicked.connect(self.scene_requested)
+        ctrl.addWidget(self.scene_btn)
         ctrl.addStretch(1)
         master = QLabel("Generale")
         master.setObjectName("info")
@@ -1516,6 +1994,7 @@ class MixerWidget(QFrame):
         titles = self.mixer.titles()
         playing = self.mixer.is_playing()
         self.play_btn.setEnabled(bool(titles))
+        self.scene_btn.setEnabled(bool(titles))
         self.play_btn.setIcon(_filled_pause_icon(18) if playing else _filled_play_icon(18))
         self.play_btn.setToolTip("Metti in pausa il mix" if playing else "Riproduci il mix")
         if not titles:
@@ -1540,6 +2019,8 @@ class MixerWidget(QFrame):
                 strip = MixStrip(self.mixer, key)
                 self._strips[key] = strip
                 self.strips_lay.addWidget(strip)
+            else:   # può essere passato alla versione 3D o tornato all'originale
+                self._strips[key].refresh_title()
         n = len(keys)
         visible = min(n, self.MAX_STRIPS_VISIBLE)
         self.strips_scroll.setFixedHeight(
@@ -1592,6 +2073,563 @@ class MixerWidget(QFrame):
     def _toggle_mute(self) -> None:
         self.mixer.set_muted(not self.mixer.muted())
         self.vol_icon_btn.setIcon(_volume_icon(16, muted=self.mixer.muted()))
+
+
+# ============================ Scena 3D ============================
+
+class SceneMap(QWidget):
+    """La scena vista dall'alto: tu al centro, con il naso verso «davanti», e
+    i suoni intorno fino a 5 m. Un suono si trascina per cambiarne direzione e
+    distanza; un click in un punto vuoto ci porta quello scelto. Pallino
+    pieno: versione 3D pronta così; vuoto: ancora da preparare."""
+
+    picked = Signal(str)   # key del suono scelto
+    moved = Signal(str)    # key del suono spostato
+    MAX_DIST = 5.0
+    SIZE = 264
+    PAD = 22
+
+    def __init__(self, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.setFixedSize(self.SIZE, self.SIZE)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CrossCursor)
+        self.setToolTip("Trascina un suono intorno alla testa. Frecce: gira e allontana "
+                        "quello scelto.")
+        self.items: list[dict] = []
+        self.current = ""
+        self._drag: dict | None = None
+
+    def set_items(self, items: list[dict], current: str) -> None:
+        self.items, self.current = items, current
+        self.update()
+
+    def _scale(self) -> tuple[float, float, float]:
+        c = self.width() / 2
+        r = c - self.PAD
+        return c, r, r / self.MAX_DIST
+
+    def _point(self, theta: float, dist: float) -> QPointF:
+        c, _r, k = self._scale()
+        a = math.radians(theta)
+        return QPointF(c + math.sin(a) * dist * k, c - math.cos(a) * dist * k)
+
+    def _item(self, key: str) -> dict | None:
+        return next((it for it in self.items if it["key"] == key), None)
+
+    def _hit(self, pos: QPointF) -> dict | None:
+        for it in sorted(self.items, key=lambda i: i["key"] != self.current):
+            p = self._point(it["scene"]["theta"], it["scene"]["dist"])
+            if math.hypot(p.x() - pos.x(), p.y() - pos.y()) < 12:
+                return it
+        return None
+
+    def _move_to(self, it: dict, pos: QPointF) -> None:
+        c, _r, k = self._scale()
+        dx, dy = (pos.x() - c) / k, (c - pos.y()) / k
+        it["scene"]["dist"] = round(min(self.MAX_DIST, max(0.5, math.hypot(dx, dy))), 1)
+        it["scene"]["theta"] = int(round(math.degrees(math.atan2(dx, dy))))
+        self.update()
+        self.moved.emit(it["key"])
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() != Qt.LeftButton:
+            return
+        pos = event.position()
+        it = self._hit(pos)
+        if it:
+            if it["key"] != self.current:
+                self.current = it["key"]
+                self.picked.emit(it["key"])
+            self._drag = it
+        else:
+            self._drag = self._item(self.current)
+            if self._drag:
+                self._move_to(self._drag, pos)
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag:
+            self._move_to(self._drag, event.position())
+        else:
+            self.setCursor(Qt.OpenHandCursor if self._hit(event.position()) else Qt.CrossCursor)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._drag = None
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        it = self._item(self.current)
+        sc = it["scene"] if it else None
+        key = event.key()
+        if sc is None or key not in (Qt.Key_Left, Qt.Key_Right, Qt.Key_Up, Qt.Key_Down):
+            super().keyPressEvent(event)
+            return
+        if key in (Qt.Key_Left, Qt.Key_Right):
+            sc["theta"] = int((sc["theta"] + (5 if key == Qt.Key_Right else -5) + 180) % 360 - 180)
+        else:
+            step = 0.2 if key == Qt.Key_Up else -0.2
+            sc["dist"] = round(min(self.MAX_DIST, max(0.5, sc["dist"] + step)), 1)
+        self.update()
+        self.moved.emit(it["key"])
+
+    def paintEvent(self, event) -> None:  # noqa: N802
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        c, r, k = self._scale()
+        w = self.width()
+        center = QPointF(c, c)
+
+        p.setPen(Qt.NoPen)
+        p.setBrush(QColor("#2b2018"))
+        p.drawEllipse(center, r, r)
+
+        font = QFont(self.font())
+        font.setPixelSize(9)
+        p.setFont(font)
+        p.setBrush(Qt.NoBrush)
+        for m in range(1, int(self.MAX_DIST) + 1):
+            p.setPen(QPen(QColor("#4a3626"), 1))
+            p.drawEllipse(center, m * k, m * k)
+            p.setPen(QColor("#8a6a52"))
+            p.drawText(QPointF(c + m * k * 0.707 + 2, c - m * k * 0.707 - 2), f"{m} m")
+        dash = QPen(QColor("#4a3626"), 1)
+        dash.setStyle(Qt.DashLine)
+        p.setPen(dash)
+        p.drawLine(QPointF(c, c - r), QPointF(c, c + r))
+        p.drawLine(QPointF(c - r, c), QPointF(c + r, c))
+
+        font.setPixelSize(9)
+        font.setBold(True)
+        font.setLetterSpacing(QFont.AbsoluteSpacing, 1.2)
+        p.setFont(font)
+        p.setPen(QColor("#c9a98c"))
+        pad = self.PAD
+        p.drawText(QRectF(0, 0, w, pad), Qt.AlignCenter, "DAVANTI")
+        p.drawText(QRectF(0, w - pad, w, pad), Qt.AlignCenter, "DIETRO")
+        for x, angle, text in ((pad / 2, -90, "SINISTRA"), (w - pad / 2, 90, "DESTRA")):
+            p.save()
+            p.translate(x, c)
+            p.rotate(angle)
+            p.drawText(QRectF(-60, -pad / 2, 120, pad), Qt.AlignCenter, text)
+            p.restore()
+
+        # la testa: orecchie, naso verso «davanti»
+        hr = max(11.0, 0.3 * k)
+        p.setPen(QPen(QColor("#fff4e8"), 1.4))
+        p.setBrush(QColor("#1a1410"))
+        for sx in (-1, 1):
+            p.drawEllipse(QPointF(c + sx * hr * 0.98, c), hr * 0.22, hr * 0.38)
+        p.drawPolygon(QPolygonF([QPointF(c - hr * 0.26, c - hr * 0.9), QPointF(c, c - hr * 1.35),
+                                 QPointF(c + hr * 0.26, c - hr * 0.9)]))
+        p.drawEllipse(center, hr, hr)
+
+        font.setBold(False)
+        font.setLetterSpacing(QFont.AbsoluteSpacing, 0)
+        for it in sorted(self.items, key=lambda i: i["key"] == self.current):
+            sc, col = it["scene"], QColor(it["color"])
+            is_current = it["key"] == self.current
+            rr = sc["dist"] * k
+            if sc["width"] > 0.02:   # quanto è largo: un arco intorno a te
+                arc = min(360.0, sc["width"] * 360.0)
+                band = QColor(col)
+                band.setAlpha(80 if is_current else 40)
+                p.setPen(QPen(band, 9, Qt.SolidLine, Qt.RoundCap))
+                p.setBrush(Qt.NoBrush)
+                rect = QRectF(c - rr, c - rr, 2 * rr, 2 * rr)
+                if arc >= 359:
+                    p.drawEllipse(rect)
+                else:   # Qt conta gli angoli da destra in senso antiorario
+                    p.drawArc(rect, int((90 - sc["theta"] - arc / 2) * 16), int(arc * 16))
+            pt = self._point(sc["theta"], sc["dist"])
+            if is_current:
+                p.setPen(QPen(QColor("#fff4e8"), 1.5))
+                p.setBrush(Qt.NoBrush)
+                p.drawEllipse(pt, 11, 11)
+            p.setPen(QPen(col, 2))
+            p.setBrush(col if it.get("filled") else QColor("#1a1410"))
+            p.drawEllipse(pt, 6.5, 6.5)
+            font.setPixelSize(11 if is_current else 10)
+            font.setBold(is_current)
+            p.setFont(font)
+            fm = p.fontMetrics()
+            name = fm.elidedText(it["name"], Qt.ElideRight, 110)
+            p.setPen(QColor("#fff4e8") if is_current else QColor("#c9a98c"))
+            left = pt.x() < c - 1   # nome verso l'esterno: due suoni davanti non si coprono
+            tw = fm.horizontalAdvance(name)
+            x = pt.x() - 15 - tw if left else pt.x() + 15
+            p.drawText(QPointF(min(max(2.0, x), w - tw - 2), pt.y() + fm.ascent() / 2 - 1), name)
+        p.end()
+
+
+class SceneView(QWidget):
+    """La scena 3D nel pannello: la mappa con i suoni del mix (e quello da cui
+    si è aperta) e, per il suono scelto, larghezza, altezza, ambiente e
+    finestra. «Applica» fa preparare le versioni 3D dei suoni cambiati."""
+
+    back_requested = Signal()
+
+    def __init__(self, spatial: SpatialJobs, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.spatial = spatial
+        self._items: list[dict] = []
+        self._current = ""
+        self._touched: set[str] = set()   # suoni nuovi che l'utente ha già spostato
+        self._loading = False
+        self.setStyleSheet("""
+            QLabel#name { font-weight: 700; font-size: 12px; }
+            QLabel#where { color: #ffb27a; font-size: 11px; }
+            QLabel#field { color: #c9a98c; font-size: 11px; }
+            QLabel#val { color: #c9a98c; font-size: 10px; }
+            QPushButton#seg {
+                background: #2b2018; color: #c9a98c; border: 1px solid #5a3e2a;
+                border-radius: 6px; padding: 3px 6px; font-size: 11px;
+            }
+            QPushButton#seg:hover { color: #fff4e8; }
+            QPushButton#seg:checked {
+                background: #ff8a3d; color: #1a1410; border: 1px solid #ff8a3d; font-weight: 700;
+            }
+            QPushButton#seg:disabled { color: #6e4d34; border: 1px solid #3a2a1f; }
+            QPushButton#back {
+                background: transparent; border: none; color: #c9a98c; font-size: 12px; padding: 2px 0;
+            }
+            QPushButton#back:hover { color: #fff4e8; }
+            QProgressBar {
+                background: #2b2018; border: none; border-radius: 3px;
+                min-height: 6px; max-height: 6px; color: transparent;
+            }
+            QProgressBar::chunk { background: #ff8a3d; border-radius: 3px; }
+        """ + _SLIDER_QSS)
+
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(8)
+
+        # Riga 1: indietro e confronto originale / 3D di tutto il mix
+        head = QHBoxLayout()
+        self.back_btn = QPushButton("‹  Libreria")
+        self.back_btn.setObjectName("back")
+        self.back_btn.setCursor(Qt.PointingHandCursor)
+        self.back_btn.clicked.connect(self.back_requested)
+        head.addWidget(self.back_btn)
+        head.addStretch(1)
+        self.ab_orig = self._seg("Originale", "Tutto il mix con i suoni originali, per confrontare")
+        self.ab_3d = self._seg("3D", "Tutto il mix con le versioni 3D pronte")
+        self.ab_orig.clicked.connect(lambda: self.spatial.set_enabled(False))
+        self.ab_3d.clicked.connect(lambda: self.spatial.set_enabled(True))
+        head.addWidget(self.ab_orig)
+        head.addWidget(self.ab_3d)
+        outer.addLayout(head)
+
+        hint = QLabel("Ascolta in cuffia. Se le cuffie hanno un loro 3D (come 360 Spatial "
+                      "Sound), spegnilo: lo fa già Cove.")
+        hint.setObjectName("hint")
+        hint.setWordWrap(True)
+        outer.addWidget(hint)
+
+        self.body = QWidget()
+        body = QVBoxLayout(self.body)
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(6)
+        self.map = SceneMap()
+        self.map.picked.connect(self._on_picked)
+        self.map.moved.connect(self._on_moved)
+        body.addWidget(self.map, 0, Qt.AlignHCenter)
+
+        who = QHBoxLayout()
+        self.name_lbl = QLabel()
+        self.name_lbl.setObjectName("name")
+        self.name_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.where_lbl = QLabel()
+        self.where_lbl.setObjectName("where")
+        who.addWidget(self.name_lbl, 1)
+        who.addWidget(self.where_lbl)
+        body.addLayout(who)
+        self.status_lbl = QLabel()
+        self.status_lbl.setObjectName("hint")
+        self.status_lbl.setWordWrap(True)
+        body.addWidget(self.status_lbl)
+
+        row = self._field_row(body, "Larghezza")
+        self.width_slider = JumpSlider()
+        self.width_slider.setRange(0, 100)
+        self.width_slider.setToolTip("Da un punto preciso a tutto intorno a te")
+        self.width_slider.valueChanged.connect(lambda v: self._edit(width=v / 100))
+        self.width_val = QLabel()
+        self.width_val.setObjectName("val")
+        self.width_val.setFixedWidth(72)
+        self.width_val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        row.addWidget(self.width_slider, 1)
+        row.addWidget(self.width_val)
+
+        row = self._field_row(body, "Altezza")
+        self.height_btns: list[tuple[int, QPushButton]] = []
+        for elev, text in SPATIAL_HEIGHTS:
+            b = self._seg(text, "Rispetto alle tue orecchie")
+            b.clicked.connect(lambda _c=False, e=elev: self._edit(elev=e))
+            self.height_btns.append((elev, b))
+            row.addWidget(b)
+        row.addStretch(1)
+
+        row = self._field_row(body, "Ambiente")
+        self.room_btns: list[tuple[str, QPushButton]] = []
+        for room, text, tip in SPATIAL_ROOMS:
+            b = self._seg(text, tip)
+            b.clicked.connect(lambda _c=False, r=room: self._edit(room=r))
+            self.room_btns.append((room, b))
+            row.addWidget(b)
+        row.addStretch(1)
+        self.room_hint = QLabel()
+        self.room_hint.setObjectName("hint")
+        self.room_hint.setContentsMargins(66, 0, 0, 0)
+        body.addWidget(self.room_hint)
+
+        row = self._field_row(body, "")
+        self.behind_btn = self._seg("Dietro una finestra", "Arrivano soprattutto i suoni bassi, "
+                                    "come da fuori")
+        self.behind_btn.clicked.connect(lambda on: self._edit(behind=on))
+        row.addWidget(self.behind_btn)
+        row.addStretch(1)
+
+        self.scroll = QScrollArea()
+        self.scroll.setWidgetResizable(True)
+        self.scroll.setWidget(self.body)
+        self.body.setAutoFillBackground(False)
+        self.scroll.viewport().setAutoFillBackground(False)
+        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll.setFrameShape(QFrame.NoFrame)
+        outer.addWidget(self.scroll, 1)
+
+        # Preparazione in corso (di qualsiasi suono)
+        self.job_box = QWidget()
+        job = QVBoxLayout(self.job_box)
+        job.setContentsMargins(0, 0, 0, 0)
+        job.setSpacing(3)
+        job_top = QHBoxLayout()
+        self.job_lbl = QLabel()
+        self.job_lbl.setObjectName("hint")
+        self.job_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.job_cancel = QPushButton("Interrompi")
+        self.job_cancel.setObjectName("secondary")
+        self.job_cancel.setCursor(Qt.PointingHandCursor)
+        self.job_cancel.clicked.connect(self.spatial.cancel_running)
+        job_top.addWidget(self.job_lbl, 1)
+        job_top.addWidget(self.job_cancel)
+        self.job_bar = QProgressBar()
+        self.job_bar.setRange(0, 100)
+        job.addLayout(job_top)
+        job.addWidget(self.job_bar)
+        outer.addWidget(self.job_box)
+
+        bottom = QHBoxLayout()
+        self.remove_btn = QPushButton("Togli 3D")
+        self.remove_btn.setObjectName("secondary")
+        self.remove_btn.setCursor(Qt.PointingHandCursor)
+        self.remove_btn.setToolTip("Questo suono torna com'era: la versione 3D si cancella")
+        self.remove_btn.clicked.connect(self._remove)
+        self.apply_btn = QPushButton("Applica")
+        self.apply_btn.setObjectName("primary")
+        self.apply_btn.setCursor(Qt.PointingHandCursor)
+        self.apply_btn.setToolTip("Prepara la versione 3D dei suoni cambiati: il mix la usa "
+                                  "appena è pronta")
+        self.apply_btn.clicked.connect(self._apply)
+        bottom.addWidget(self.remove_btn)
+        bottom.addStretch(1)
+        bottom.addWidget(self.apply_btn)
+        outer.addLayout(bottom)
+
+        spatial.progress.connect(lambda *_: self._refresh())
+        spatial.finished.connect(lambda *_: self._refresh())
+        spatial.queue_changed.connect(self._refresh)
+        spatial.changed.connect(lambda _key: self._refresh())
+
+    @staticmethod
+    def _seg(text: str, tip: str) -> QPushButton:
+        b = QPushButton(text)
+        b.setObjectName("seg")
+        b.setCheckable(True)
+        b.setCursor(Qt.PointingHandCursor)
+        b.setToolTip(tip)
+        return b
+
+    @staticmethod
+    def _field_row(parent: QVBoxLayout, text: str) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        lbl = QLabel(text)
+        lbl.setObjectName("field")
+        lbl.setFixedWidth(62)
+        row.addWidget(lbl)
+        parent.addLayout(row)
+        return row
+
+    def preferred_height(self) -> int:
+        """Altezza per mostrare tutto senza scorrere."""
+        return (self.sizeHint().height() - self.scroll.sizeHint().height()
+                + self.body.sizeHint().height() + 4)
+
+    # ---- suoni ----
+
+    def open(self, entries: list[tuple[str, str]], current: str) -> None:
+        """entries: (key, file originale) dei suoni da mostrare."""
+        room = self.spatial.common_room()
+        self._items = []
+        for i, (key, path) in enumerate(entries):
+            sc = self.spatial.wanted_scene(key)
+            self._items.append({"key": key, "path": path, "name": Path(path).stem,
+                                "color": SCENE_COLORS[i % len(SCENE_COLORS)],
+                                "scene": dict(sc) if sc else None})
+        # i suoni ancora senza 3D vanno dove non c'è già nessuno
+        taken = [it["scene"]["theta"] for it in self._items if it["scene"]]
+        for i, it in enumerate(self._items):
+            if it["scene"] is None:
+                it["scene"] = default_scene(i, room)
+                it["scene"]["theta"] = self._free_direction(taken)
+                taken.append(it["scene"]["theta"])
+        self._touched = set()
+        keys = [it["key"] for it in self._items]
+        self._current = current if current in keys else (keys[0] if keys else "")
+        self.map.set_items(self._items, self._current)
+        self._load_controls()
+        self._refresh()
+        self.map.setFocus()
+
+    @staticmethod
+    def _free_direction(taken: list[int]) -> int:
+        """La prima direzione comoda (prima davanti, poi ai lati e dietro) ad
+        almeno 60° dalle altre; se non c'è, la più lontana."""
+        candidates = (-35, 35, 0, -110, 110, 180, -70, 70, -145, 145)
+        if not taken:
+            return candidates[0]
+        def gap(theta: int) -> float:
+            return min(abs((theta - t + 180) % 360 - 180) for t in taken)
+        for theta in candidates:
+            if gap(theta) >= 60:
+                return theta
+        return max(candidates, key=gap)
+
+    def _cur(self) -> dict | None:
+        return next((it for it in self._items if it["key"] == self._current), None)
+
+    def _dirty(self, it: dict) -> bool:
+        """Il suono ha modifiche ancora da preparare."""
+        wanted = self.spatial.wanted_scene(it["key"])
+        if wanted is None:
+            return it["key"] in self._touched
+        return scene_of(it["scene"]) != wanted
+
+    def _on_picked(self, key: str) -> None:
+        self._current = key
+        self._load_controls()
+        self._refresh()
+
+    def _on_moved(self, key: str) -> None:
+        self._touched.add(key)
+        self._refresh()
+
+    def _edit(self, **changes) -> None:
+        it = self._cur()
+        if not it or self._loading:
+            return
+        it["scene"].update(changes)
+        self._touched.add(it["key"])
+        self._load_controls()
+        self._refresh()
+
+    def _load_controls(self) -> None:
+        it = self._cur()
+        self.map.current = self._current   # anche quando la scelta non viene dalla mappa
+        self.map.update()
+        for w in (self.width_slider, self.behind_btn,
+                  *(b for _e, b in self.height_btns), *(b for _r, b in self.room_btns)):
+            w.setEnabled(it is not None)
+        if not it:
+            return
+        sc = it["scene"]
+        self._loading = True
+        self.width_slider.setValue(round(sc["width"] * 100))
+        self._loading = False
+        self.width_val.setText(width_text(sc["width"]))
+        near = min(SPATIAL_HEIGHTS, key=lambda h: abs(h[0] - sc["elev"]))[0]
+        for elev, b in self.height_btns:
+            b.setChecked(elev == near)
+        for room, b in self.room_btns:
+            b.setChecked(room == sc["room"])
+        self.room_hint.setText(next(t for r, _n, t in SPATIAL_ROOMS if r == sc["room"]))
+        self.behind_btn.setChecked(bool(sc["behind"]))
+        fm = self.name_lbl.fontMetrics()
+        self.name_lbl.setText(fm.elidedText(it["name"], Qt.ElideRight, 220))
+        self.name_lbl.setToolTip(it["name"])
+        self.name_lbl.setStyleSheet(f"color: {it['color']};")
+
+    def _refresh(self) -> None:
+        if not self._items:
+            return
+        on = self.spatial.config.spatial_on
+        ready = self.spatial.any_ready()
+        self.ab_orig.setChecked(not on)
+        self.ab_3d.setChecked(on)
+        self.ab_orig.setEnabled(ready)
+        self.ab_3d.setEnabled(ready)
+
+        for it in self._items:
+            it["filled"] = self.spatial.state(it["key"]) == "ready" and not self._dirty(it)
+        self.map.update()
+
+        it = self._cur()
+        if it:
+            key = it["key"]
+            state, err, dirty = self.spatial.state(key), self.spatial.error(key), self._dirty(it)
+            self.where_lbl.setText(scene_text(it["scene"]))
+            if state == "running":
+                _k, pct, eta = self.spatial.running()
+                status = f"Preparo la versione 3D: {pct:.0f}%" + (f", {eta_text(eta)}." if eta >= 0 else ".")
+            elif state == "queued":
+                status = "In coda: parte quando finisce quella in preparazione."
+            elif dirty and self.spatial.scene(key):
+                status = "Modifiche da applicare: finché non è pronta suona la versione di prima."
+            elif dirty:
+                status = "Premi Applica: Cove prepara la versione 3D e il mix la usa appena è pronta."
+            elif err:
+                status = f"Non riuscito: {err}"
+            elif state == "ready":
+                status = "Versione 3D pronta." + ("" if on else " Ora però suonano gli originali.")
+            else:
+                status = "Ancora com'era: spostalo dove vuoi e premi Applica."
+            self.status_lbl.setText(status)
+            self.remove_btn.setVisible(state != "none" or self.spatial.scene(key) is not None)
+
+        rkey, pct, eta = self.spatial.running()
+        if rkey:
+            name = next((i["name"] for i in self._items if i["key"] == rkey), path_from_key(rkey).stem)
+            name = self.job_lbl.fontMetrics().elidedText(name, Qt.ElideRight, 150)
+            self.job_lbl.setText(f"Preparo «{name}»: {pct:.0f}%"
+                                 + (f" · {eta_text(eta)}" if eta >= 0 else ""))
+            self.job_bar.setValue(int(pct))
+        self.job_box.setVisible(bool(rkey))
+
+        n = sum(1 for i in self._items if self._dirty(i))
+        self.apply_btn.setEnabled(n > 0)
+        self.apply_btn.setText("Applica" if n <= 1 else f"Applica a {n} suoni")
+
+    def _apply(self) -> None:
+        for it in self._items:
+            if self._dirty(it):
+                self.spatial.request(it["key"], it["path"], it["scene"])
+        self._touched.clear()
+        self._refresh()
+
+    def _remove(self) -> None:
+        it = self._cur()
+        if not it:
+            return
+        self.spatial.remove(it["key"])
+        theta = it["scene"]["theta"]   # resta dov'era, solo con le impostazioni di base
+        it["scene"] = default_scene(self._items.index(it), self.spatial.common_room())
+        it["scene"]["theta"] = theta
+        self._touched.discard(it["key"])
+        self._load_controls()
+        self._refresh()
 
 
 # ============================ Popup principale ============================
@@ -1693,10 +2731,17 @@ class PopupWindow(QWidget):
         header.addWidget(self.folder_btn)
         inner.addLayout(header)
 
+        # Libreria (cartella, link, lista) oppure scena 3D: una alla volta
+        self.library_page = QWidget()
+        library = QVBoxLayout(self.library_page)
+        library.setContentsMargins(0, 0, 0, 0)
+        library.setSpacing(10)
+        inner.addWidget(self.library_page, 1)
+
         self.folder_lbl = QLabel(self._folder_label())
         self.folder_lbl.setObjectName("hint")
         self.folder_lbl.setToolTip(str(self.config.download_dir))
-        inner.addWidget(self.folder_lbl)
+        library.addWidget(self.folder_lbl)
 
         # URL row
         url_row = QHBoxLayout()
@@ -1710,13 +2755,13 @@ class PopupWindow(QWidget):
         self.dl_btn.clicked.connect(self.start_download)
         url_row.addWidget(self.url_edit, 1)
         url_row.addWidget(self.dl_btn)
-        inner.addLayout(url_row)
+        library.addLayout(url_row)
 
         self.url_error = QLabel()
         self.url_error.setObjectName("error")
         self.url_error.setWordWrap(True)
         self.url_error.hide()
-        inner.addWidget(self.url_error)
+        library.addWidget(self.url_error)
         self._url_error_timer = QTimer(self)
         self._url_error_timer.setSingleShot(True)
         self._url_error_timer.setInterval(4000)
@@ -1738,17 +2783,34 @@ class PopupWindow(QWidget):
         self.scroll.viewport().setAutoFillBackground(False)
         self.scroll.setMinimumHeight(80)
         self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        inner.addWidget(self.scroll, 1)
+        library.addWidget(self.scroll, 1)
+
+        # Versioni 3D: il mix le suona al posto degli originali quando sono pronte
+        self.spatial = SpatialJobs(self.config, self)
 
         # Mixer: più file insieme; in fondo i controlli generali
         self.mixer = Mixer(self.config, self)
+        self.mixer.source_for = self.spatial.source
         self.mixer.track_state_changed.connect(self._sync_rows)
         self.mixer.track_failed.connect(self._on_track_failed)
+
+        self._scene_open = False
+        self.scene_view = SceneView(self.spatial)
+        self.scene_view.back_requested.connect(self.close_scene)
+        self.scene_view.hide()
+        inner.addWidget(self.scene_view, 1)
+
         self.mixer_widget = MixerWidget(self.mixer)
+        self.mixer_widget.scene_requested.connect(lambda: self.open_scene(""))
         inner.addWidget(self.mixer_widget)
         self.mixer.volume_changed.connect(self._sync_volume)
         # il riquadro del mix cresce con i suoni: il pannello si adatta
         self.mixer.changed.connect(self._resize_animated)
+
+        self.spatial.changed.connect(self._on_spatial_changed)
+        self.spatial.progress.connect(lambda key, _pct, _eta: self._sync_spatial_rows(key))
+        self.spatial.queue_changed.connect(self._sync_spatial_rows)
+        self.spatial.finished.connect(self._on_spatial_finished)
 
         # Animazione
         self._anim = QPropertyAnimation(self, b"geometry")
@@ -1793,10 +2855,15 @@ class PopupWindow(QWidget):
     def _target_geometry(self) -> QRect:
         avail, at_top, at_left = self._panel_area(self._screen())
         self._at_top = at_top
-        # Altezza: base 250 (header + url + mixer) + 72 per riga (max 6 visibili,
-        # le altre via scroll). Al massimo l'85% dell'altezza schermo.
-        h = max(POPUP_H_MIN, 250 + 72 * min(len(self._rows), 6) + self._strips_height())
-        h = min(h, int(avail.height() * 0.85))
+        if self._scene_open:
+            # scena 3D: intestazione + scena + mix
+            h = (28 + self.folder_btn.sizeHint().height() + 20
+                 + self.scene_view.preferred_height() + self.mixer_widget.sizeHint().height())
+        else:
+            # Altezza: base 250 (header + url + mixer) + 72 per riga (max 6
+            # visibili, le altre via scroll)
+            h = max(POPUP_H_MIN, 250 + 72 * min(len(self._rows), 6) + self._strips_height())
+        h = min(h, int(avail.height() * 0.85))   # al massimo l'85% dello schermo
         x = avail.left() + POPUP_MARGIN if at_left else avail.right() - POPUP_W - POPUP_MARGIN + 1
         y = avail.top() + POPUP_MARGIN if at_top else avail.bottom() - h - POPUP_MARGIN + 1
         return QRect(x, y, POPUP_W, h)
@@ -1835,7 +2902,8 @@ class PopupWindow(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
-        self.url_edit.setFocus()
+        if not self._scene_open:
+            self.url_edit.setFocus()
         self._anim.stop()
         self._anim.setStartValue(self.geometry())
         self._anim.setEndValue(target)
@@ -1931,6 +2999,7 @@ class PopupWindow(QWidget):
         if row.is_library:
             row.set_play_state(self.mixer.state(row.key))
             row.set_volume(self.mixer.volume(row.file_path))
+            row.set_spatial_state(*self._spatial_row_state(row.key))
 
     @Slot(str)
     def _sync_rows(self, key: str) -> None:
@@ -2067,10 +3136,12 @@ class PopupWindow(QWidget):
         se il salvataggio era in attesa."""
         for dl in list(self._downloads.values()):
             dl.shutdown()
+        self.spatial.shutdown()
         self.mixer.shutdown()
 
     def _connect_row(self, row: DownloadRow) -> None:
         row.open_folder_requested.connect(self._open_folder)
+        row.spatial_requested.connect(self.open_scene)
         row.toggle_requested.connect(self._toggle_track)
         row.volume_requested.connect(self._set_track_volume)
         row.delete_requested.connect(self._delete_file)
@@ -2133,6 +3204,8 @@ class PopupWindow(QWidget):
             for row in rows:
                 row.show_error(f"Impossibile eliminare: {e.strerror or e}")
             return
+        if not hide:   # la versione 3D di un suono incluso resta per quando torna
+            self.spatial.remove(key)
         for row in rows:  # rimuovi anche la riga
             self._remove_row(row)
         self.mixer.forget(file_path)
@@ -2206,9 +3279,70 @@ class PopupWindow(QWidget):
 
     def keyPressEvent(self, event) -> None:
         if event.key() == Qt.Key_Escape:
-            self.hide_animated()
+            if self._scene_open:
+                self.close_scene()
+            else:
+                self.hide_animated()
         else:
             super().keyPressEvent(event)
+
+    # ----- scena 3D -----
+
+    @Slot(str)
+    def open_scene(self, file_path: str = "") -> None:
+        """La scena 3D con i suoni del mix, più file_path se non c'è già."""
+        entries = [(k, self.mixer.track_path(k)) for k in self.mixer.keys()]
+        key = path_key(file_path) if file_path else ""
+        if key and key not in {k for k, _p in entries}:
+            entries.insert(0, (key, file_path))
+        if not entries:
+            return
+        self.scene_view.open(entries, key or entries[0][0])
+        self._scene_open = True
+        self.library_page.hide()
+        self.folder_btn.hide()
+        self.scene_view.show()
+        self._resize_animated()
+
+    def close_scene(self) -> None:
+        self._scene_open = False
+        self.scene_view.hide()
+        self.library_page.show()
+        self.folder_btn.show()
+        self._resize_animated()
+
+    def _spatial_row_state(self, key: str) -> tuple[str, float]:
+        state = self.spatial.state(key)
+        if state == "running":
+            return state, self.spatial.running()[1]
+        if state == "ready" and not self.config.spatial_on:
+            return "off", 0.0
+        return state, 0.0
+
+    def _sync_spatial_rows(self, key: str = "") -> None:
+        for row in self._rows.values():
+            if row.is_library and (not key or row.key == key):
+                row.set_spatial_state(*self._spatial_row_state(row.key))
+
+    @Slot(str)
+    def _on_spatial_changed(self, key: str) -> None:
+        self.mixer.refresh_source(key)
+        self._sync_spatial_rows()   # anche il confronto con gli originali li cambia tutti
+
+    @Slot(str, bool, str)
+    def _on_spatial_finished(self, key: str, ok: bool, error: str) -> None:
+        """A pannello chiuso una notifica dice che la versione 3D è pronta
+        (preparare un file di ore richiede minuti)."""
+        tray = getattr(QApplication.instance(), "tray_ref", None)
+        if not tray or self.isVisible() or (not ok and not error):
+            return
+        name = next((Path(r.file_path).stem for r in self._rows.values()
+                     if r.is_library and r.key == key), path_from_key(key).stem)
+        if ok:
+            tray.showMessage("Versione 3D pronta", name, QSystemTrayIcon.Information, 4000)
+        else:
+            tray.showMessage("Versione 3D non riuscita", f"{name}: {error}",
+                             QSystemTrayIcon.Warning, 5000)
 
 
 # ============================ Tasti multimediali ============================

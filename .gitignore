@@ -20,6 +20,9 @@ config.json
 # yt-dlp aggiornato da PyPI a run-time (+ cache di yt-dlp)
 ytdlp/
 
+# Versioni 3D dei suoni, preparate a run-time da spatial.py
+3d/
+
 # Log
 *.log
 
