@@ -189,6 +189,10 @@ class Config:
     spatial: dict[str, dict] = field(default_factory=dict)
     spatial_room: str = "nessuno"
     spatial_on: bool = True   # False: tutto il mix senza 3D, per confrontare
+    # scene salvate: {"name", "room", "sounds": [{"key", "volume", "scene"}]},
+    # e il nome dell'ultima richiamata o salvata
+    scenes: list[dict] = field(default_factory=list)
+    scene_name: str = ""
 
     @classmethod
     def load(cls) -> "Config":
@@ -214,6 +218,8 @@ class Config:
                              if isinstance(v, dict)},
                     spatial_room=str(data.get("spatial_room", "nessuno")),
                     spatial_on=bool(data.get("spatial_on", True)),
+                    scenes=clean_scenes(data.get("scenes")),
+                    scene_name=str(data.get("scene_name", "")),
                 )
             except Exception:
                 pass
@@ -225,7 +231,8 @@ class Config:
                 "panel_corner": self.panel_corner, "welcomed": self.welcomed,
                 "hidden_builtins": self.hidden_builtins,
                 "spatial": self.spatial, "spatial_room": self.spatial_room,
-                "spatial_on": self.spatial_on}
+                "spatial_on": self.spatial_on, "scenes": self.scenes,
+                "scene_name": self.scene_name}
         try:
             CONFIG_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False),
                                    encoding="utf-8")
@@ -741,6 +748,37 @@ def scene_of(d: dict) -> dict:
     return {"theta": int(round(theta)), "dist": round(num("dist", 2, 0.5, 5), 1),
             "width": round(num("width", 0.25, 0, 1), 2), "elev": int(num("elev", 0, -45, 75)),
             "behind": bool(d.get("behind", False)), "motion": motion}
+
+
+SCENE_NAME_MAX = 40
+
+
+def clean_scene_name(name: str) -> str:
+    return " ".join(str(name).split())[:SCENE_NAME_MAX]
+
+
+def clean_scenes(raw) -> list[dict]:
+    """Le scene salvate lette da config.json, con i campi giusti e senza
+    nomi doppi (contano anche maiuscole diverse)."""
+    rooms = {r for r, _n, _t in SPATIAL_ROOMS}
+    out, seen = [], set()
+    for s in raw if isinstance(raw, list) else []:
+        if not isinstance(s, dict):
+            continue
+        name = clean_scene_name(s.get("name", ""))
+        if not name or name.casefold() in seen:
+            continue
+        sounds = []
+        for snd in s.get("sounds") or []:
+            if isinstance(snd, dict) and snd.get("key"):
+                sc = snd.get("scene")
+                sounds.append({"key": str(snd["key"]),
+                               "volume": _clamp_vol(snd.get("volume", TRACK_VOLUME_DEFAULT)),
+                               "scene": scene_of(sc) if isinstance(sc, dict) else None})
+        room = str(s.get("room", "nessuno"))
+        seen.add(name.casefold())
+        out.append({"name": name, "room": room if room in rooms else "nessuno", "sounds": sounds})
+    return out
 
 
 def motion_theta(sc: dict, t: float) -> float:
@@ -1469,6 +1507,8 @@ class Mixer(QObject):
     volume_changed = Signal(str, int)    # key, volume della traccia 0–100
     spatial_changed = Signal(str)        # key ("" = tutti): scena 3D o confronto cambiati
     orbit_moved = Signal()               # i suoni che si muovono si sono spostati
+    scenes_changed = Signal()            # scene salvate: elenco o scena attuale cambiati
+    scene_recalled = Signal()            # una scena salvata è tornata nel mix
 
     def __init__(self, config: Config, parent: QObject | None = None):
         super().__init__(parent)
@@ -1589,6 +1629,117 @@ class Mixer(QObject):
     def _stop_motion(self, key: str) -> None:
         self._motion_t.pop(key, None)
         self._live_theta.pop(key, None)
+
+    # ---- scene salvate ----
+    # Una scena è il mix com'è: quali suoni, i loro volumi, dove sono e come
+    # si muovono, e l'ambiente. Volume generale e ripetizione restano fuori.
+
+    def saved_scenes(self) -> list[str]:
+        return [s["name"] for s in self.config.scenes]
+
+    def _find_scene(self, name: str) -> dict | None:
+        k = clean_scene_name(name).casefold()
+        return next((s for s in self.config.scenes if s["name"].casefold() == k), None) if k else None
+
+    def has_scene(self, name: str) -> bool:
+        return self._find_scene(name) is not None
+
+    def current_scene(self) -> str:
+        """L'ultima scena richiamata o salvata, se esiste ancora."""
+        s = self._find_scene(self.config.scene_name)
+        return s["name"] if s else ""
+
+    def scene_modified(self) -> bool:
+        """Il mix non è più com'era nella scena attuale."""
+        s = self._find_scene(self.config.scene_name)
+        if s is None:
+            return False
+        def norm(room: str, sounds: list[dict]):
+            return room, sorted((x["key"], x["volume"], json.dumps(x["scene"], sort_keys=True))
+                                for x in sounds)
+        saved = [x for x in s["sounds"] if path_from_key(x["key"]).is_file()]  # i file spariti non contano
+        now = self._snapshot()
+        return norm(s["room"], saved) != norm(now["room"], now["sounds"])
+
+    def _snapshot(self) -> dict:
+        return {"room": self.config.spatial_room,
+                "sounds": [{"key": k,
+                            "volume": self.config.track_volumes.get(k, TRACK_VOLUME_DEFAULT),
+                            "scene": self.scene(k)} for k in self._tracks]}
+
+    def save_scene(self, name: str) -> str:
+        """Salva il mix come scena; con il nome di una che c'è già la
+        sostituisce. Ritorna il nome usato ("" se non c'è niente da salvare)."""
+        name = clean_scene_name(name)
+        if not name or not self._tracks:
+            return ""
+        scene = {"name": name, **self._snapshot()}
+        old = self._find_scene(name)
+        if old is None:
+            self.config.scenes.append(scene)
+        else:
+            self.config.scenes[self.config.scenes.index(old)] = scene
+        self.config.scene_name = name
+        self.config.save()
+        self.scenes_changed.emit()
+        return name
+
+    def delete_scene(self, name: str) -> None:
+        s = self._find_scene(name)
+        if s is None:
+            return
+        self.config.scenes.remove(s)
+        if self._find_scene(self.config.scene_name) is None:
+            self.config.scene_name = ""
+        self.config.save()
+        self.scenes_changed.emit()
+
+    def recall_scene(self, name: str) -> tuple[int, int]:
+        """Rimette nel mix una scena salvata e lo fa suonare: i suoni che non
+        ne fanno parte escono, gli altri tornano con volume, posizione e
+        movimento della scena; l'ambiente è il suo e il 3D si accende.
+        Ritorna (suoni tornati, suoni che non ci sono più). Se non ne torna
+        nessuno il mix resta com'era."""
+        s = self._find_scene(name)
+        if s is None:
+            return 0, 0
+        wanted, missing = [], 0
+        for snd in s["sounds"]:
+            p = path_from_key(snd["key"])
+            if p.is_file():
+                wanted.append((path_key(p), str(p), snd))
+            else:
+                missing += 1
+        if not wanted:
+            return 0, missing
+        keys = {k for k, _p, _s in wanted}
+        for key in [k for k in self._tracks if k not in keys]:
+            self._remove(key, fade=True)
+        self.config.spatial_room = s["room"]
+        self.engine.set_room(s["room"])
+        self.config.spatial_on = True
+        for key, path, snd in wanted:
+            self.config.track_volumes[key] = snd["volume"]
+            if snd["scene"]:
+                self.config.spatial[key] = scene_of(snd["scene"])
+            else:
+                self.config.spatial.pop(key, None)
+            self._stop_motion(key)
+            if key in self._tracks:
+                self._tracks[key].set_gain(self._gain(key))
+                self._route(key)
+            else:
+                self._add(path)
+            self.volume_changed.emit(key, snd["volume"])
+        self.config.scene_name = s["name"]
+        self._save_mix()   # salva anche il resto della configurazione
+        self.play_all()
+        self.spatial_changed.emit("")
+        self.scenes_changed.emit()
+        self.scene_recalled.emit()
+        print(f"[scene] richiamata «{s['name']}»: {len(wanted)} suoni"
+              + (f", {missing} spariti" if missing else ""), file=sys.stderr)
+        return len(wanted), missing
 
     # ---- stato ----
 
@@ -2349,7 +2500,9 @@ class SceneView(QWidget):
     tutti. Ogni cambiamento si sente subito."""
 
     back_requested = Signal()
+    size_changed = Signal()   # le righe delle scene salvate sono cambiate
     FLUSH_MS = 40   # trascinando, i filtri si rifanno al massimo 25 volte al secondo
+    CHIP_MAX_W = 150   # nomi di scena più lunghi finiscono con i puntini
 
     def __init__(self, mixer: Mixer, parent: QWidget | None = None):
         super().__init__(parent)
@@ -2380,6 +2533,21 @@ class SceneView(QWidget):
                 background: transparent; border: none; color: #c9a98c; font-size: 12px; padding: 2px 0;
             }
             QPushButton#back:hover { color: #fff4e8; }
+            QPushButton#add {
+                background: transparent; color: #ff8a3d; border: 1px dashed #6e4d34;
+                border-radius: 6px; padding: 3px 8px; font-size: 11px;
+            }
+            QPushButton#add:hover { color: #fff4e8; border: 1px dashed #ff8a3d; }
+            QPushButton#link {
+                background: transparent; border: none; color: #c9a98c; font-size: 11px; padding: 0 2px;
+            }
+            QPushButton#link:hover { color: #fff4e8; }
+            QPushButton#ok {
+                background: #ff8a3d; color: #1a1410; border: none; border-radius: 6px;
+                padding: 4px 10px; font-size: 11px; font-weight: 700;
+            }
+            QPushButton#ok:disabled { background: #5a3e2a; color: #1a1410; }
+            QLineEdit#scene_name { padding: 3px 8px; border-radius: 6px; font-size: 11px; }
         """ + _SLIDER_QSS)
 
         outer = QVBoxLayout(self)
@@ -2407,6 +2575,70 @@ class SceneView(QWidget):
         hint.setObjectName("hint")
         hint.setWordWrap(True)
         outer.addWidget(hint)
+
+        # Scene salvate: un pulsante per scena (un clic la richiama), poi «+ Salva»
+        scenes = QHBoxLayout()
+        scenes.setSpacing(4)
+        lbl = QLabel("Scene")
+        lbl.setObjectName("field")
+        lbl.setFixedWidth(62)
+        lbl.setContentsMargins(0, 4, 0, 0)
+        scenes.addWidget(lbl, 0, Qt.AlignTop)
+        self._scenes_row = scenes
+        self._chips_box: QWidget | None = None
+        self._chips: dict[str, QPushButton] = {}
+        self._chip_names: tuple[str, ...] | None = None
+        outer.addLayout(scenes)
+
+        # sotto: cosa succede ed «Elimina»; mentre si salva, il nome
+        self.scene_info = QWidget()
+        info = QHBoxLayout(self.scene_info)
+        info.setContentsMargins(66, 0, 0, 0)
+        info.setSpacing(6)
+        self.scene_hint = QLabel()
+        self.scene_hint.setObjectName("hint")
+        self.scene_hint.setWordWrap(True)
+        info.addWidget(self.scene_hint, 1)
+        self.scene_del_btn = QPushButton("Elimina")
+        self.scene_del_btn.setObjectName("link")
+        self.scene_del_btn.setCursor(Qt.PointingHandCursor)
+        self.scene_del_btn.clicked.connect(self._delete_scene)
+        info.addWidget(self.scene_del_btn, 0, Qt.AlignTop)
+        outer.addWidget(self.scene_info)
+        self._del_armed = QTimer(self)   # «Elimina» chiede conferma per qualche secondo
+        self._del_armed.setSingleShot(True)
+        self._del_armed.setInterval(3000)
+        self._del_armed.timeout.connect(self._refresh_scenes)
+        self._scene_note = ""            # avviso dopo un richiamo, per qualche secondo
+        self._note_timer = QTimer(self)
+        self._note_timer.setSingleShot(True)
+        self._note_timer.setInterval(6000)
+        self._note_timer.timeout.connect(lambda: self._set_note(""))
+
+        self.scene_editor = QWidget()
+        ed = QHBoxLayout(self.scene_editor)
+        ed.setContentsMargins(66, 0, 0, 0)
+        ed.setSpacing(4)
+        self.scene_name_edit = QLineEdit()
+        self.scene_name_edit.setObjectName("scene_name")
+        self.scene_name_edit.setPlaceholderText("Nome della scena")
+        self.scene_name_edit.setMaxLength(SCENE_NAME_MAX)
+        self.scene_name_edit.returnPressed.connect(self._save_scene)
+        self.scene_name_edit.textChanged.connect(self._on_scene_name)
+        self.scene_name_edit.installEventFilter(self)   # Esc annulla, non chiude la scena
+        self.scene_ok_btn = QPushButton("Salva")
+        self.scene_ok_btn.setObjectName("ok")
+        self.scene_ok_btn.setCursor(Qt.PointingHandCursor)
+        self.scene_ok_btn.clicked.connect(self._save_scene)
+        cancel = QPushButton("Annulla")
+        cancel.setObjectName("link")
+        cancel.setCursor(Qt.PointingHandCursor)
+        cancel.clicked.connect(self._end_save)
+        ed.addWidget(self.scene_name_edit, 1)
+        ed.addWidget(self.scene_ok_btn)
+        ed.addWidget(cancel)
+        self.scene_editor.hide()
+        outer.addWidget(self.scene_editor)
 
         self.body = QWidget()
         body = QVBoxLayout(self.body)
@@ -2502,6 +2734,12 @@ class SceneView(QWidget):
 
         mixer.orbit_moved.connect(self._on_orbit)
         mixer.spatial_changed.connect(lambda _key: self._refresh())
+        # «hai cambiato la scena»: posizioni, volumi, suoni del mix, elenco
+        mixer.spatial_changed.connect(lambda _key: self._refresh_scenes())
+        mixer.volume_changed.connect(lambda _key, _v: self._refresh_scenes())
+        mixer.changed.connect(self._refresh_scenes)
+        mixer.scenes_changed.connect(self._refresh_scenes)
+        self._refresh_scenes()
 
     @staticmethod
     def _seg(text: str, tip: str) -> QPushButton:
@@ -2550,6 +2788,7 @@ class SceneView(QWidget):
         self._on_orbit()
         self._load_controls()
         self._refresh()
+        self._refresh_scenes()
         self.map.setFocus()
 
     @staticmethod
@@ -2686,6 +2925,161 @@ class SceneView(QWidget):
             status = "Suona com'era: trascinalo per metterlo intorno a te."
         self.status_lbl.setText(status)
         self.remove_btn.setVisible(has_scene)
+
+    # ---- scene salvate ----
+
+    def _rebuild_chips(self) -> None:
+        """Un pulsante per scena e «+ Salva», su più righe se non ci stanno."""
+        if self._chips_box is not None:
+            self._chips_box.hide()
+            self._chips_box.deleteLater()
+        box = QWidget(self)
+        rows = QVBoxLayout(box)
+        rows.setContentsMargins(0, 0, 0, 0)
+        rows.setSpacing(4)
+        self._chips = {}
+        buttons = []
+        for name in self._chip_names or ():
+            b = self._seg(name, f"Rimetti «{name}»: suoni, volumi, posizioni e ambiente")
+            b.setParent(box)
+            b.ensurePolished()
+            b.setText(b.fontMetrics().elidedText(name.replace("&", "&&"), Qt.ElideRight,
+                                                 self.CHIP_MAX_W))
+            b.clicked.connect(lambda _c=False, n=name: self._recall(n))
+            self._chips[name] = b
+            buttons.append(b)
+        add = QPushButton("+ Salva", box)
+        add.setObjectName("add")
+        add.setCursor(Qt.PointingHandCursor)
+        add.setToolTip("Salva questa combinazione: suoni, volumi, posizioni, movimenti e ambiente")
+        add.clicked.connect(self._start_save)
+        add.ensurePolished()
+        buttons.append(add)
+        avail = POPUP_W - 32 - 66 - 6   # pannello meno margini ed etichetta
+        row, used = None, 0
+        for b in buttons:
+            w = b.sizeHint().width()
+            if row is None or used + w > avail:
+                if row is not None:
+                    row.addStretch(1)
+                row = QHBoxLayout()
+                row.setSpacing(4)
+                rows.addLayout(row)
+                used = 0
+            row.addWidget(b)
+            used += w + 4
+        row.addStretch(1)
+        self._scenes_row.addWidget(box, 1)
+        self._chips_box = box
+
+    def _refresh_scenes(self) -> None:
+        names = tuple(self.mixer.saved_scenes())
+        if names != self._chip_names:
+            self._chip_names = names
+            self._rebuild_chips()
+            self.size_changed.emit()
+        current = self.mixer.current_scene()
+        for name, b in self._chips.items():
+            b.setChecked(name == current)
+        if self._scene_note:
+            text = self._scene_note
+        elif current and self.mixer.scene_modified():
+            text = f"Hai cambiato «{current}»: con «+ Salva» la aggiorni."
+        elif current:
+            text = f"Stai ascoltando «{current}»."
+        elif names:
+            text = "Un clic su una scena la rimette com'era."
+        else:
+            text = "Salva questa combinazione per ritrovarla con un clic."
+        self.scene_hint.setText(text)
+        armed = self._del_armed.isActive()
+        self.scene_del_btn.setText("Sicuro? Elimina" if armed else "Elimina")
+        self.scene_del_btn.setToolTip(f"Elimina la scena «{current}»" if current else "")
+        self.scene_del_btn.setVisible(bool(current))
+
+    def _set_note(self, text: str) -> None:
+        self._scene_note = text
+        if text:
+            self._note_timer.start()
+        self._refresh_scenes()
+
+    def _recall(self, name: str) -> None:
+        self._flush()   # uno spostamento in corso non finisce nella scena richiamata
+        self._end_save()
+        loaded, missing = self.mixer.recall_scene(name)
+        if not loaded:
+            note = "I suoni di questa scena non ci sono più."
+        elif missing == 1:
+            note = "Un suono della scena non c'è più: il resto è com'era."
+        elif missing:
+            note = f"{missing} suoni della scena non ci sono più: il resto è com'era."
+        else:
+            note = ""
+        self._set_note(note)
+
+    def _new_scene_name(self) -> str:
+        taken = {n.casefold() for n in self.mixer.saved_scenes()}
+        i = 1
+        while f"scena {i}" in taken:
+            i += 1
+        return f"Scena {i}"
+
+    def _start_save(self) -> None:
+        self._flush()
+        self._del_armed.stop()
+        name = self.mixer.current_scene() or self._new_scene_name()
+        self.scene_info.hide()
+        self.scene_editor.show()
+        self.scene_name_edit.setText(name)
+        self._on_scene_name(name)
+        self.scene_name_edit.selectAll()
+        self.scene_name_edit.setFocus()
+        self.size_changed.emit()
+
+    def _on_scene_name(self, text: str) -> None:
+        name = clean_scene_name(text)
+        current = self.mixer.current_scene()
+        if not name or not self.mixer.has_scene(name):
+            label = "Salva"
+        elif name.casefold() == current.casefold():
+            label = "Aggiorna"
+        else:
+            label = "Sostituisci"
+        self.scene_ok_btn.setText(label)
+        self.scene_ok_btn.setEnabled(bool(name))
+
+    def _save_scene(self) -> None:
+        self._flush()
+        if self.mixer.save_scene(self.scene_name_edit.text()):
+            self._set_note("")
+            self._end_save()
+
+    def _end_save(self) -> None:
+        if self.scene_editor.isHidden():
+            return
+        self.scene_editor.hide()
+        self.scene_info.show()
+        self._refresh_scenes()
+        self.map.setFocus()
+        self.size_changed.emit()
+
+    def _delete_scene(self) -> None:
+        current = self.mixer.current_scene()
+        if not current:
+            return
+        if not self._del_armed.isActive():   # primo clic: chiede conferma
+            self._del_armed.start()
+            self._refresh_scenes()
+            return
+        self._del_armed.stop()
+        self.mixer.delete_scene(current)
+
+    def eventFilter(self, obj, event) -> bool:  # noqa: N802
+        if (obj is self.scene_name_edit and event.type() == QEvent.KeyPress
+                and event.key() == Qt.Key_Escape):
+            self._end_save()
+            return True
+        return super().eventFilter(obj, event)
 
     def _remove(self) -> None:
         it = self._cur()
@@ -2863,6 +3257,11 @@ class PopupWindow(QWidget):
         self._scene_open = False
         self.scene_view = SceneView(self.mixer)
         self.scene_view.back_requested.connect(self.close_scene)
+        self.scene_view.size_changed.connect(
+            lambda: self._resize_animated() if self._scene_open else None)
+        # una scena richiamata (anche dal menu dell'icona) cambia i suoni sulla mappa
+        self.mixer.scene_recalled.connect(
+            lambda: self.open_scene("") if self._scene_open else None)
         self.scene_view.hide()
         inner.addWidget(self.scene_view, 1)
 
@@ -3632,6 +4031,35 @@ def main() -> int:
     act_play = QAction("Riproduci il mix", menu)
     act_play.triggered.connect(mixer.toggle_all)
     menu.addAction(act_play)
+
+    # Scene salvate: si richiamano anche da qui, senza aprire il pannello
+    scenes_menu = QMenu("Scene", menu)
+    menu.addMenu(scenes_menu)
+
+    def recall_from_tray(name: str) -> None:
+        loaded, missing = mixer.recall_scene(name)
+        if not loaded:
+            tray.showMessage(name, "I suoni di questa scena non ci sono più.",
+                             QSystemTrayIcon.Warning, 5000)
+        elif missing:
+            text = ("Un suono della scena non c'è più" if missing == 1
+                    else f"{missing} suoni della scena non ci sono più")
+            tray.showMessage(name, text + ": il resto è com'era.",
+                             QSystemTrayIcon.Information, 5000)
+
+    def fill_scenes_menu() -> None:
+        scenes_menu.clear()
+        current = mixer.current_scene()
+        names = mixer.saved_scenes()
+        for name in names:
+            act = scenes_menu.addAction(name.replace("&", "&&"))
+            act.setCheckable(True)
+            act.setChecked(name == current)
+            act.triggered.connect(lambda _c=False, n=name: recall_from_tray(n))
+        scenes_menu.menuAction().setVisible(bool(names))
+    mixer.scenes_changed.connect(fill_scenes_menu)
+    menu.aboutToShow.connect(fill_scenes_menu)
+    fill_scenes_menu()
 
     act_folder = QAction("Apri cartella download", menu)
     def open_dl_folder():
