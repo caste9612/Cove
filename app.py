@@ -103,8 +103,8 @@ from PySide6.QtCore import (
     QVariantAnimation, Signal, Slot,
 )
 from PySide6.QtGui import (
-    QAction, QColor, QDesktopServices, QFont, QGuiApplication, QIcon, QPainter,
-    QPainterPath, QPen, QPixmap, QPolygonF,
+    QAction, QColor, QDesktopServices, QFont, QFontMetrics, QGuiApplication, QIcon,
+    QPainter, QPainterPath, QPen, QPixmap, QPolygonF,
 )
 from PySide6.QtMultimedia import (
     QAudioBufferOutput, QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer,
@@ -185,7 +185,7 @@ class Config:
     # nascondono, e «Ripristina suoni inclusi» li rimette
     hidden_builtins: list[str] = field(default_factory=list)
     # 3D in cuffia: path_key → scena del suono (theta, dist, width, elev,
-    # behind, moving); l'ambiente è uno per tutta la scena
+    # behind, motion); l'ambiente è uno per tutta la scena
     spatial: dict[str, dict] = field(default_factory=dict)
     spatial_room: str = "nessuno"
     spatial_on: bool = True   # False: tutto il mix senza 3D, per confrontare
@@ -704,7 +704,17 @@ LIVE_RATE = 48000
 LIVE_BLOCK = 2048         # campioni: un blocco di calcolo ogni 43 ms
 LIVE_BUFFER_S = 0.15      # audio pronto nell'uscita: margine contro i ritardi del pannello
 LIVE_IDLE_S = 5           # tanto tempo senza suoni in 3D: uscita e calcolo si fermano
-ORBIT_DEG_S = 8.0         # «In movimento»: un giro intorno alla testa in 45 s
+ORBIT_DEG_S = 8.0         # «Gira intorno»: un giro intorno alla testa in 45 s
+SWING_DEG = 60.0          # «Avanti e indietro»: tanto per lato da dove lo metti,
+SWING_S = 16.0            # andata e ritorno in tanto
+MOTIONS = (   # id, nome, cosa fa
+    ("fermo", "Fermo", "Resta dove l'hai messo"),
+    ("giro", "Gira intorno", "Gira piano intorno a te: un giro in 45 s"),
+    ("pendolo", "Avanti e indietro",
+     "Scorre avanti e indietro intorno a dove l'hai messo, fino a 60° per lato: "
+     "andata e ritorno in 16 s"),
+)
+MOTION_IDS = tuple(m for m, _n, _t in MOTIONS)
 
 
 def live_format() -> QAudioFormat:
@@ -725,9 +735,22 @@ def scene_of(d: dict) -> dict:
             v = default
         return min(hi, max(lo, v))
     theta = (num("theta", 0, -720, 720) + 180) % 360 - 180
+    motion = d.get("motion")
+    if motion not in MOTION_IDS:   # le scene di prima avevano solo il giro
+        motion = "giro" if d.get("moving") else "fermo"
     return {"theta": int(round(theta)), "dist": round(num("dist", 2, 0.5, 5), 1),
             "width": round(num("width", 0.25, 0, 1), 2), "elev": int(num("elev", 0, -45, 75)),
-            "behind": bool(d.get("behind", False)), "moving": bool(d.get("moving", False))}
+            "behind": bool(d.get("behind", False)), "motion": motion}
+
+
+def motion_theta(sc: dict, t: float) -> float:
+    """La direzione, dopo t secondi, di un suono che si muove partendo da sc."""
+    theta = float(sc["theta"])
+    if sc["motion"] == "giro":
+        theta += ORBIT_DEG_S * t
+    elif sc["motion"] == "pendolo":
+        theta += SWING_DEG * math.sin(2 * math.pi * t / SWING_S)
+    return (theta + 180.0) % 360.0 - 180.0
 
 
 def default_scene(theta: int = -35) -> dict:
@@ -1445,7 +1468,7 @@ class Mixer(QObject):
     track_failed = Signal(str, str)      # key, messaggio
     volume_changed = Signal(str, int)    # key, volume della traccia 0–100
     spatial_changed = Signal(str)        # key ("" = tutti): scena 3D o confronto cambiati
-    orbit_moved = Signal()               # i suoni «In movimento» si sono spostati
+    orbit_moved = Signal()               # i suoni che si muovono si sono spostati
 
     def __init__(self, config: Config, parent: QObject | None = None):
         super().__init__(parent)
@@ -1470,8 +1493,10 @@ class Mixer(QObject):
         # 3D in cuffia: i suoni con una scena passano da qui
         self.engine = LiveEngine(self)
         self.engine.set_room(self.config.spatial_room)
-        # «In movimento»: la direzione del momento, che non si salva
-        self._orbit_theta: dict[str, float] = {}
+        # i suoni che si muovono: da quanti secondi e la direzione del
+        # momento; non si salvano
+        self._motion_t: dict[str, float] = {}
+        self._live_theta: dict[str, float] = {}
         self._orbit = QTimer(self)
         self._orbit.setInterval(100)
         self._orbit.timeout.connect(self._move_orbits)
@@ -1489,16 +1514,19 @@ class Mixer(QObject):
         return scene_of(sc) if sc else None
 
     def live_theta(self, key: str) -> float | None:
-        """Dove si trova adesso un suono «In movimento»."""
-        return self._orbit_theta.get(key)
+        """Dove si trova adesso un suono che si muove."""
+        return self._live_theta.get(key)
 
     def set_scene(self, key: str, scene: dict | None) -> None:
         """La scena 3D di key; None lo fa tornare normale. Si sente subito."""
+        old = self.scene(key)
         if scene is None:
             self.config.spatial.pop(key, None)
         else:
             self.config.spatial[key] = scene_of(scene)
-        self._orbit_theta.pop(key, None)   # chi si muove riparte da qui
+        new = self.scene(key)
+        if not (old and new and old["theta"] == new["theta"] and old["motion"] == new["motion"]):
+            self._stop_motion(key)   # spostato o cambiato movimento: riparte da qui
         if scene is not None and not self.config.spatial_on:
             # chi sposta un suono vuole sentirlo: si esce dal confronto «Senza 3D»
             self.set_spatial_on(True)
@@ -1529,26 +1557,38 @@ class Mixer(QObject):
     def _route(self, key: str, instant: bool = False) -> None:
         t = self._tracks.get(key)
         if t is not None:
-            t.set_spatial(self._active_scene(key), instant)   # se il 3D manca, l'errore è già nel log
-        moving = any(self.is_spatial(k) and (self._active_scene(k) or {}).get("moving")
+            sc = self._active_scene(key)
+            if sc is not None and key in self._live_theta:   # si muove: resta dov'è arrivato
+                sc = {**sc, "theta": self._live_theta[key]}
+            t.set_spatial(sc, instant)   # se il 3D manca, l'errore è già nel log
+        self._update_orbit_timer()
+        self.changed.emit()   # le strisce dicono «3D»
+
+    def _update_orbit_timer(self) -> None:
+        moving = any(self.is_spatial(k)
+                     and (self._active_scene(k) or {}).get("motion", "fermo") != "fermo"
                      for k in self._tracks)
         if moving and not self._orbit.isActive():
             self._orbit.start()
         elif not moving:
             self._orbit.stop()
-        self.changed.emit()   # le strisce dicono «3D»
 
     def _move_orbits(self) -> None:
         if self._paused:
             return
         for key in self._tracks:
             sc = self._active_scene(key)
-            if sc and sc["moving"] and self.is_spatial(key):
-                theta = self._orbit_theta.get(key, sc["theta"]) + ORBIT_DEG_S * 0.1
-                theta = (theta + 180.0) % 360.0 - 180.0
-                self._orbit_theta[key] = theta
+            if sc and sc["motion"] != "fermo" and self.is_spatial(key):
+                t = self._motion_t.get(key, 0.0) + self._orbit.interval() / 1000
+                self._motion_t[key] = t
+                theta = motion_theta(sc, t)
+                self._live_theta[key] = theta
                 self.engine.set_scene(key, {**sc, "theta": theta})
         self.orbit_moved.emit()
+
+    def _stop_motion(self, key: str) -> None:
+        self._motion_t.pop(key, None)
+        self._live_theta.pop(key, None)
 
     # ---- stato ----
 
@@ -1713,7 +1753,8 @@ class Mixer(QObject):
         if t is None:
             return
         t.remove(fade)
-        self._orbit_theta.pop(key, None)
+        self._stop_motion(key)
+        self._update_orbit_timer()
         if not self._tracks:
             self._paused = True
         self._save_mix()
@@ -2081,6 +2122,22 @@ class MixerWidget(QFrame):
 
 # ============================ Scena 3D ============================
 
+class SegButton(QPushButton):
+    """Pulsante a scelta: quando è scelto il testo va in grassetto, quindi
+    è largo già da prima quanto il grassetto (altrimenti si taglia)."""
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        s = super().sizeHint()
+        bold = QFont(self.font())
+        bold.setBold(True)
+        extra = QFontMetrics(bold).horizontalAdvance(self.text()) \
+            - self.fontMetrics().horizontalAdvance(self.text())
+        return QSize(s.width() + max(0, extra), s.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802
+        return self.sizeHint()
+
+
 class SceneMap(QWidget):
     """La scena vista dall'alto: tu al centro, con il naso verso «davanti», e
     i suoni intorno fino a 5 m. Un suono si trascina per cambiarne direzione e
@@ -2122,9 +2179,15 @@ class SceneMap(QWidget):
     def _item(self, key: str) -> dict | None:
         return next((it for it in self.items if it["key"] == key), None)
 
+    @staticmethod
+    def _theta(it: dict) -> float:
+        """Dove si vede: dove si trova adesso, se si muove."""
+        live = it.get("live")
+        return it["scene"]["theta"] if live is None else live
+
     def _hit(self, pos: QPointF) -> dict | None:
         for it in sorted(self.items, key=lambda i: i["key"] != self.current):
-            p = self._point(it["scene"]["theta"], it["scene"]["dist"])
+            p = self._point(self._theta(it), it["scene"]["dist"])
             if math.hypot(p.x() - pos.x(), p.y() - pos.y()) < 12:
                 return it
         return None
@@ -2134,6 +2197,7 @@ class SceneMap(QWidget):
         dx, dy = (pos.x() - c) / k, (c - pos.y()) / k
         it["scene"]["dist"] = round(min(self.MAX_DIST, max(0.5, math.hypot(dx, dy))), 1)
         it["scene"]["theta"] = int(round(math.degrees(math.atan2(dx, dy))))
+        it["live"] = None   # se si muove, riparte da qui
         self.update()
         self.moved.emit(it["key"])
 
@@ -2170,7 +2234,10 @@ class SceneMap(QWidget):
             super().keyPressEvent(event)
             return
         if key in (Qt.Key_Left, Qt.Key_Right):
-            sc["theta"] = int((sc["theta"] + (5 if key == Qt.Key_Right else -5) + 180) % 360 - 180)
+            # chi gira riparte da dove si vede; chi va avanti e indietro sposta il centro
+            base = self._theta(it) if sc.get("motion") == "giro" else sc["theta"]
+            sc["theta"] = int(round(base + (5 if key == Qt.Key_Right else -5) + 180) % 360 - 180)
+            it["live"] = None
         else:
             step = 0.2 if key == Qt.Key_Up else -0.2
             sc["dist"] = round(min(self.MAX_DIST, max(0.5, sc["dist"] + step)), 1)
@@ -2233,19 +2300,29 @@ class SceneMap(QWidget):
         for it in sorted(self.items, key=lambda i: i["key"] == self.current):
             sc, col = it["scene"], QColor(it["color"])
             is_current = it["key"] == self.current
+            theta = self._theta(it)
             rr = sc["dist"] * k
+            rect = QRectF(c - rr, c - rr, 2 * rr, 2 * rr)
+            p.setBrush(Qt.NoBrush)
+            motion = sc.get("motion", "fermo")
+            if motion != "fermo":   # il percorso, tratteggiato
+                trail = QColor(col)
+                trail.setAlpha(150 if is_current else 80)
+                p.setPen(QPen(trail, 1.3, Qt.DashLine))
+                if motion == "giro":
+                    p.drawEllipse(rect)
+                else:   # Qt conta gli angoli da destra in senso antiorario
+                    p.drawArc(rect, int((90 - sc["theta"] - SWING_DEG) * 16), int(2 * SWING_DEG * 16))
             if sc["width"] > 0.02:   # quanto è largo: un arco intorno a te
                 arc = min(360.0, sc["width"] * 360.0)
                 band = QColor(col)
                 band.setAlpha(80 if is_current else 40)
                 p.setPen(QPen(band, 9, Qt.SolidLine, Qt.RoundCap))
-                p.setBrush(Qt.NoBrush)
-                rect = QRectF(c - rr, c - rr, 2 * rr, 2 * rr)
                 if arc >= 359:
                     p.drawEllipse(rect)
-                else:   # Qt conta gli angoli da destra in senso antiorario
-                    p.drawArc(rect, int((90 - sc["theta"] - arc / 2) * 16), int(arc * 16))
-            pt = self._point(sc["theta"], sc["dist"])
+                else:
+                    p.drawArc(rect, int((90 - theta - arc / 2) * 16), int(arc * 16))
+            pt = self._point(theta, sc["dist"])
             if is_current:
                 p.setPen(QPen(QColor("#fff4e8"), 1.5))
                 p.setBrush(Qt.NoBrush)
@@ -2375,14 +2452,20 @@ class SceneView(QWidget):
             row.addWidget(b)
         row.addStretch(1)
 
+        row = self._field_row(body, "Movimento")
+        self.motion_btns: list[tuple[str, QPushButton]] = []
+        for motion, text, tip in MOTIONS:
+            b = self._seg(text, tip)
+            b.clicked.connect(lambda _c=False, m=motion: self._set_motion(m))
+            self.motion_btns.append((motion, b))
+            row.addWidget(b)
+        row.addStretch(1)
+
         row = self._field_row(body, "")
         self.behind_btn = self._seg("Dietro una finestra", "Arrivano soprattutto i suoni bassi, "
                                     "come da fuori")
         self.behind_btn.clicked.connect(lambda on: self._edit(behind=on))
-        self.moving_btn = self._seg("In movimento", "Gira piano intorno a te: un giro in 45 s")
-        self.moving_btn.clicked.connect(self._on_moving)
         row.addWidget(self.behind_btn)
-        row.addWidget(self.moving_btn)
         row.addStretch(1)
 
         row = self._field_row(body, "Ambiente")
@@ -2422,7 +2505,7 @@ class SceneView(QWidget):
 
     @staticmethod
     def _seg(text: str, tip: str) -> QPushButton:
-        b = QPushButton(text)
+        b = SegButton(text)
         b.setObjectName("seg")
         b.setCheckable(True)
         b.setCursor(Qt.PointingHandCursor)
@@ -2516,28 +2599,34 @@ class SceneView(QWidget):
         self._flush()
         self._load_controls()
 
-    def _on_moving(self, on: bool) -> None:
+    def _set_motion(self, motion: str) -> None:
         it = self._cur()
-        if not it:
+        if not it or self._loading:
             return
-        live = self.mixer.live_theta(it["key"])
-        if not on and live is not None:   # si ferma dove si trova
-            it["scene"]["theta"] = int(round(live))
-        self._edit(moving=on)
+        changes = {"motion": motion}
+        if it.get("live") is not None:   # si ferma, o cambia movimento, da dove si trova
+            changes["theta"] = int(round(it["live"]))
+        it["live"] = None
+        self._edit(**changes)
 
     def _on_orbit(self) -> None:
-        """I suoni «In movimento» si spostano anche sulla mappa."""
+        """I suoni che si muovono si spostano anche sulla mappa."""
         moved = False
         for it in self._items:
-            live = self.mixer.live_theta(it["key"])
-            if live is not None and it["scene"].get("moving") and it["key"] not in self._pending:
-                it["scene"]["theta"] = int(round(live))
+            live = None
+            if it["scene"].get("motion", "fermo") != "fermo" and it["key"] not in self._pending:
+                live = self.mixer.live_theta(it["key"])
+            if live != it.get("live"):
+                it["live"] = live
                 moved = True
         if moved and self.isVisible():
             self.map.update()
-            it = self._cur()
-            if it:
-                self.where_lbl.setText(scene_text(it["scene"]))
+            self._show_where()
+
+    def _show_where(self) -> None:
+        it = self._cur()
+        if it:
+            self.where_lbl.setText(scene_text({**it["scene"], "theta": SceneMap._theta(it)}))
 
     def _set_room(self, room: str) -> None:
         self.mixer.set_room(room)
@@ -2547,7 +2636,7 @@ class SceneView(QWidget):
         it = self._cur()
         self.map.current = self._current   # anche quando la scelta non viene dalla mappa
         self.map.update()
-        for w in (self.width_slider, self.behind_btn, self.moving_btn,
+        for w in (self.width_slider, self.behind_btn, *(b for _m, b in self.motion_btns),
                   *(b for _e, b in self.height_btns)):
             w.setEnabled(it is not None)
         room = self.mixer.config.spatial_room
@@ -2565,12 +2654,13 @@ class SceneView(QWidget):
         for elev, b in self.height_btns:
             b.setChecked(elev == near)
         self.behind_btn.setChecked(bool(sc["behind"]))
-        self.moving_btn.setChecked(bool(sc.get("moving")))
+        for m, b in self.motion_btns:
+            b.setChecked(m == sc.get("motion", "fermo"))
         fm = self.name_lbl.fontMetrics()
         self.name_lbl.setText(fm.elidedText(it["name"], Qt.ElideRight, 220))
         self.name_lbl.setToolTip(it["name"])
         self.name_lbl.setStyleSheet(f"color: {it['color']};")
-        self.where_lbl.setText(scene_text(sc))
+        self._show_where()
 
     def _refresh(self) -> None:
         if not self._items:
@@ -2602,8 +2692,11 @@ class SceneView(QWidget):
         if not it:
             return
         self._pending.discard(it["key"])
-        self.mixer.set_scene(it["key"], None)   # resta sulla mappa dov'era, ma suona com'era
-        it["scene"]["moving"] = False
+        if it.get("live") is not None:   # resta sulla mappa dove si trova, ma suona com'era
+            it["scene"]["theta"] = int(round(it["live"]))
+        self.mixer.set_scene(it["key"], None)
+        it["scene"]["motion"] = "fermo"
+        it["live"] = None
         self._load_controls()
         self._refresh()
 
