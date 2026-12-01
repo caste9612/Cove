@@ -2834,6 +2834,13 @@ class SceneView(QWidget):
         self._refresh_scenes()
         self.map.setFocus()
 
+    def keys(self) -> list[str]:
+        """I suoni sulla mappa."""
+        return [it["key"] for it in self._items]
+
+    def current_key(self) -> str:
+        return self._current
+
     @staticmethod
     def _free_direction(taken: list[int]) -> int:
         """La prima direzione comoda (prima davanti, poi ai lati e dietro) ad
@@ -3306,6 +3313,14 @@ class PopupWindow(QWidget):
         # una scena richiamata (anche dal menu dell'icona) cambia i suoni sulla mappa
         self.mixer.scene_recalled.connect(
             lambda: self.open_scene("") if self._scene_open else None)
+        # un suono uscito dal mix (✕, finito, errore) esce anche dalla mappa;
+        # a fine giro, così i cambi di una scena richiamata arrivano insieme
+        self._scene_sync = QTimer(self)
+        self._scene_sync.setSingleShot(True)
+        self._scene_sync.setInterval(0)
+        self._scene_sync.timeout.connect(self._sync_scene)
+        self.mixer.changed.connect(
+            lambda: self._scene_sync.start() if self._scene_open else None)
         self.scene_view.hide()
         inner.addWidget(self.scene_view, 1)
 
@@ -3809,6 +3824,16 @@ class PopupWindow(QWidget):
         self.folder_btn.hide()
         self.scene_view.show()
         self._resize_animated()
+
+    def _sync_scene(self) -> None:
+        if not self._scene_open:
+            return
+        keys = self.mixer.keys()
+        if not keys:
+            self.close_scene()
+        elif set(keys) != set(self.scene_view.keys()):
+            self.scene_view.open([(k, self.mixer.track_path(k)) for k in keys],
+                                 self.scene_view.current_key())
 
     def close_scene(self) -> None:
         self._scene_open = False
