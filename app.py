@@ -2648,6 +2648,7 @@ class SceneView(QWidget):
         info.addWidget(self.scene_del_btn, 0, Qt.AlignTop)
         outer.addWidget(self.scene_info)
         self._del_armed = QTimer(self)   # «Elimina» chiede conferma per qualche secondo
+        self._del_name = ""              # ...e solo per la scena su cui si è cliccato
         self._del_armed.setSingleShot(True)
         self._del_armed.setInterval(3000)
         self._del_armed.timeout.connect(self._refresh_scenes)
@@ -3034,7 +3035,7 @@ class SceneView(QWidget):
         else:
             text = "Salva questa combinazione per ritrovarla con un clic."
         self.scene_hint.setText(text)
-        armed = self._del_armed.isActive()
+        armed = self._del_armed.isActive() and self._del_name == current
         self.scene_del_btn.setText("Sicuro? Elimina" if armed else "Elimina")
         self.scene_del_btn.setToolTip(f"Elimina la scena «{current}»" if current else "")
         self.scene_del_btn.setVisible(bool(current))
@@ -3109,7 +3110,8 @@ class SceneView(QWidget):
         current = self.mixer.current_scene()
         if not current:
             return
-        if not self._del_armed.isActive():   # primo clic: chiede conferma
+        if not (self._del_armed.isActive() and self._del_name == current):
+            self._del_name = current     # primo clic: chiede conferma
             self._del_armed.start()
             self._refresh_scenes()
             return
