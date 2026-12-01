@@ -1328,12 +1328,18 @@ class Track(QObject):
     FADE_IN_MS = 400   # i preset sono loop senza fade nel file: partirebbero di colpo
     FADE_OUT_MS = 250
     ROUTE_MS = 400     # dall'uscita normale al 3D e ritorno
+    _serial = 0
 
     def __init__(self, key: str, path: str, engine: LiveEngine, parent: QObject | None = None):
         super().__init__(parent)
         self.key = key
         self.path = path
         self.engine = engine
+        # Nel 3D ogni Track ha un nome tutto suo: lo stesso file tolto e
+        # rimesso subito ha due Track (una sta ancora sfumando) che non
+        # devono scambiarsi l'audio né togliersi il posto a vicenda.
+        Track._serial += 1
+        self._ekey = f"{key}#{Track._serial}"
         self.player = QMediaPlayer(self)
         self.audio = QAudioOutput(self)
         self.player.setAudioOutput(self.audio)
@@ -1382,10 +1388,10 @@ class Track(QObject):
         non è disponibile (il suono resta normale)."""
         if scene is not None:
             if self._x == 0.0 and self._x_target == 0.0:
-                if not self.engine.attach(self.key, scene):
+                if not self.engine.attach(self._ekey, scene):
                     return False
             else:
-                self.engine.set_scene(self.key, scene)
+                self.engine.set_scene(self._ekey, scene)
         target = 1.0 if scene is not None else 0.0
         if target == self._x_target:
             return True
@@ -1408,11 +1414,11 @@ class Track(QObject):
 
     def _on_route_done(self) -> None:
         if self._x_target == 0.0:
-            self.engine.detach(self.key)
+            self.engine.detach(self._ekey)
 
     def _on_buffer(self, buf) -> None:
         if self._x > 0.0 or self._x_target > 0.0:
-            self.engine.push(self.key, buf)
+            self.engine.push(self._ekey, buf)
 
     # ---- riproduzione ----
 
@@ -1448,7 +1454,7 @@ class Track(QObject):
         self._fade.stop()
         self._route.stop()
         if self._x > 0.0 or self._x_target > 0.0:
-            self.engine.detach(self.key)
+            self.engine.detach(self._ekey)
         self._x = self._x_target = 0.0
         for sig in (self.player.playbackStateChanged, self.player.mediaStatusChanged,
                     self.player.errorOccurred, self._buffers.audioBufferReceived):
@@ -1463,7 +1469,7 @@ class Track(QObject):
         a = self._x * math.pi / 2
         self.audio.setVolume(g * math.cos(a))
         if self._x > 0.0 or self._x_target > 0.0:
-            self.engine.set_gain(self.key, 0.0 if self.audio.isMuted() else g * math.sin(a))
+            self.engine.set_gain(self._ekey, 0.0 if self.audio.isMuted() else g * math.sin(a))
 
     def _start_fade(self, end: float, ms: int) -> None:
         self._fade.stop()
@@ -1623,7 +1629,7 @@ class Mixer(QObject):
                 self._motion_t[key] = t
                 theta = motion_theta(sc, t)
                 self._live_theta[key] = theta
-                self.engine.set_scene(key, {**sc, "theta": theta})
+                self._tracks[key].set_spatial({**sc, "theta": theta})
         self.orbit_moved.emit()
 
     def _stop_motion(self, key: str) -> None:
