@@ -108,6 +108,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtMultimedia import (
     QAudioBufferOutput, QAudioFormat, QAudioOutput, QAudioSink, QMediaDevices, QMediaPlayer,
+    QtAudio,
 )
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import (
@@ -839,6 +840,8 @@ class LiveEngine(QObject):
         self._sink: QAudioSink | None = None
         self._io = None
         self._device_id = b""
+        self._retry_at = 0.0       # l'uscita non si è aperta: quando riprovare
+        self._failed = False
         self._idle = 0             # campioni scritti senza suoni in 3D
         self._timer = QTimer(self)
         self._timer.setInterval(10)
@@ -951,14 +954,27 @@ class LiveEngine(QObject):
             self._timer.start()
 
     def _open_sink(self) -> None:
-        device = QMediaDevices.defaultAudioOutput()
-        sink = QAudioSink(device, live_format(), self)
-        sink.setBufferSize(int(LIVE_RATE * LIVE_BUFFER_S) * 8)
-        io = sink.start()
-        if io is None:
-            print(f"[3d] uscita non disponibile: {device.description()}", file=sys.stderr)
-            sink.deleteLater()
+        """Apre l'uscita sul dispositivo predefinito. Se non si apre (cuffie
+        spente, nessun dispositivo) _tick riprova una volta al secondo."""
+        now = time.monotonic()
+        if now < self._retry_at:
             return
+        device = QMediaDevices.defaultAudioOutput()
+        sink = io = None
+        if not device.isNull():
+            sink = QAudioSink(device, live_format(), self)
+            sink.setBufferSize(int(LIVE_RATE * LIVE_BUFFER_S) * 8)
+            io = sink.start()
+        if io is None:
+            if not self._failed:   # nel log una volta, non a ogni tentativo
+                print(f"[3d] uscita non disponibile: {device.description() or 'nessuna'}; "
+                      "riprovo", file=sys.stderr)
+            self._failed = True
+            self._retry_at = now + 1.0
+            if sink is not None:
+                sink.deleteLater()
+            return
+        self._failed = False
         self._sink, self._io, self._device_id = sink, io, bytes(device.id())
         print(f"[3d] uscita: {device.description()}", file=sys.stderr)
 
@@ -969,14 +985,27 @@ class LiveEngine(QObject):
         self._sink = self._io = None
 
     def _tick(self) -> None:
-        if self._mix is None or self._io is None:
+        if self._mix is None:
             return
+        if self._sink is not None and self._sink.state() == QtAudio.State.StoppedState:
+            # dispositivo staccato o errore: si riapre sul predefinito
+            print(f"[3d] uscita interrotta: {self._sink.error()}", file=sys.stderr)
+            self._close_sink()
+        # il volume voluto: quello del momento (gain) cambia solo mentre si calcola
+        audible = any(s.target for s in self._mix.sources.values())
+        if self._sink is None:
+            if not audible:   # niente da far sentire: si riprova quando servirà
+                self._timer.stop()
+                return
+            self._open_sink()
+            if self._sink is None:
+                return
         block_bytes = LIVE_BLOCK * 8
         written = 0
         while self._sink.bytesFree() >= block_bytes and written < 8:
             self._io.write(self._mix.next_block().tobytes())
             written += 1
-        if any(s.gain or s.target for s in self._mix.sources.values()):
+        if audible:
             self._idle = 0
         else:   # niente si sente (mix in pausa, muto o vuoto): le code dei
                 # riverberi finiscono, poi tutto si ferma
