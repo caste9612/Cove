@@ -13,7 +13,8 @@
 To have white noise or rain while working, I had to keep the video open in a browser tab, with ads and
 interruptions. Cove downloads the audio of a YouTube link once, at its original quality, and plays it from a
 small panel in the system tray, also with the media keys. Several sounds can play together, each with its own
-volume: rain over a drone, white noise under music.
+volume: rain over a drone, white noise under music. With headphones, each sound of the mix can also be placed
+around you in 3D: rain behind, the drone in front, a fire on the left.
 
 <p align="center"><img src="docs/screenshots/panel.webp" width="420" alt="Cove's panel: the library of built-in sounds and, at the bottom, a mix of rain, drone and white noise playing, each with its progress and volume" /></p>
 
@@ -63,6 +64,14 @@ chmod +x Cove-*-x86_64.AppImage
   once. At the bottom of the panel, each sound in the mix gets a strip with its progress (click or drag
   to move through it), its volume and ✕ to take it out of the mix, plus play/pause for the whole mix,
   general volume, mute and repeat. The mix comes back, paused, the next time Cove starts.
+- **3D in headphones**: *Scena 3D* shows the sounds of the mix as dots around your head. Drag one to put
+  it in front, to the side, behind, nearer or farther, and you hear it move straight away. Each sound can
+  also be wider or narrower, higher or lower, stay still, circle slowly around you or swing back and forth,
+  and the whole mix can sit in a room (small room, wooden cabin, hall, outdoors). *Senza 3D* switches back
+  to the plain mix to compare. Cove computes the 3D itself, from measurements of a dummy head, so it works
+  with any headphones: if they have their own virtual surround (such as 360 Spatial Sound), turn it off.
+- **Saved scenes**: a combination of sounds, volumes, positions and room can be saved with a name and
+  brought back with a click, from the 3D panel or from the tray menu.
 - **Media keys**: the play and pause keys of keyboards and headphones pause and resume the mix from
   anywhere, and still reach other players when Cove isn't the one playing. Cove also shows up in the
   Windows media controls, or in the media widgets of Linux desktops (MPRIS), with what is playing.
@@ -121,16 +130,20 @@ How it is put together:
 
 - `Cove.exe` is a small launcher (PyInstaller, without Qt) that starts `runtime\pythonw.exe app.py`. This
   avoids DLL clashes on PCs with Anaconda in the PATH, whose old `msvcp140`/`concrt140` collide with PySide6.
-- `runtime/` is the official embedded Python with PySide6, yt-dlp and the WinRT media packages, without the
-  Qt modules and the development files Cove doesn't use (about 105 MB instead of 700). It isn't versioned:
+- `runtime/` is the official embedded Python with PySide6, yt-dlp, numpy and the WinRT media packages,
+  without the Qt modules and the development files Cove doesn't use (about 140 MB instead of 700). It isn't versioned:
   `tools/prepare_runtime.py` builds it with pinned versions and checks the hash of the Python zip.
 - On Linux the AppImage's `AppRun` starts `runtime/bin/python3 app.py`. `runtime/` there is
-  python-build-standalone with PySide6, yt-dlp and dbus-fast, keeping only the Qt modules, plugins and
+  python-build-standalone with PySide6, yt-dlp, numpy and dbus-fast, keeping only the Qt modules, plugins and
   libraries Cove loads; `prepare_runtime.py` checks that it still decodes Opus after pruning. Settings,
   downloads and yt-dlp updates go to `~/.local/share/Cove`, since the AppImage is read-only.
 - `app.py` plays Opus and WebM through QtMultimedia's FFmpeg backend, so it doesn't depend on the codecs
   installed in the system. Each sound of the mix is a separate player; the system's audio server mixes
   them.
+- In 3D a sound doesn't go to its own audio output: its player hands the decoded audio to `spatial.py`,
+  which filters it with the head measurements (HRTF) of its direction, by partitioned convolution in numpy,
+  and adds the room's echoes; Cove plays the result through a single `QAudioSink`. When a sound moves, the
+  old and new filters crossfade; when it enters or leaves 3D, the two paths crossfade, so it never stops.
 - Each download runs yt-dlp in a separate process. Once a day Cove checks PyPI and installs a newer
   yt-dlp, with `yt-dlp-ejs`, in `ytdlp\` next to the app; the next download uses it. If
   [Deno](https://deno.com) is installed, yt-dlp uses it for YouTube's JavaScript challenges.
@@ -142,10 +155,12 @@ How it is put together:
 Cove/
 ├── app.py            # the app (PySide6)
 ├── mpris.py          # media keys on Linux (MPRIS)
+├── spatial.py        # 3D in headphones (HRTF, rooms)
 ├── launcher.py       # the wrapper compiled into Cove.exe
 ├── audio/            # the built-in sounds
-├── runtime/          # Python 3.14 + PySide6 + yt-dlp + winrt/dbus-fast (not versioned)
-├── tools/            # build, runtime, presets and icon scripts
+├── data/             # head measurements for the 3D (SADIE II, KU100)
+├── runtime/          # Python 3.14 + PySide6 + yt-dlp + numpy + winrt/dbus-fast (not versioned)
+├── tools/            # build, runtime, presets, icon and HRTF scripts
 ├── cove.iss          # Inno Setup script
 └── VERSION
 ```
@@ -153,3 +168,8 @@ Cove/
 ## License
 
 [MIT](LICENSE)
+
+The head measurements in `data/hrtf_sadie_ku100.npz` come from the
+[SADIE II database](https://doi.org/10.3390/app8112029) (subject D1, Neumann KU100 dummy head),
+© 2018 University of York, under the Apache License 2.0: see [data/LICENSE-SADIE.txt](data/LICENSE-SADIE.txt)
+for the license and the changes made for Cove.
