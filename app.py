@@ -147,8 +147,17 @@ TRACK_VOLUME_DEFAULT = 70
 PANEL_CORNERS = ("auto", "bottom-right", "top-right", "bottom-left", "top-left")
 
 
-def _clamp_vol(v) -> int:
-    return max(0, min(100, int(v)))
+def _clamp_vol(v, default: int = TRACK_VOLUME_DEFAULT) -> int:
+    """Un volume 0–100; un valore che non è un numero (config.json scritto
+    a mano) vale default invece di far perdere tutte le impostazioni."""
+    try:
+        return max(0, min(100, int(v)))
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _as_dict(v) -> dict:
+    return v if isinstance(v, dict) else {}
 
 
 BUILTIN_PREFIX = "builtin:"
@@ -210,12 +219,12 @@ class Config:
                     volume=_clamp_vol(data.get("volume", 70)),
                     mix=mix,
                     track_volumes={str(k): _clamp_vol(v)
-                                   for k, v in (data.get("track_volumes") or {}).items()},
+                                   for k, v in _as_dict(data.get("track_volumes")).items()},
                     panel_corner=corner if corner in PANEL_CORNERS else "auto",
                     welcomed=bool(data.get("welcomed", False)),
                     hidden_builtins=[str(n) for n in data.get("hidden_builtins", [])
                                      if n in BUILTIN_SOUNDS],
-                    spatial={str(k): v for k, v in (data.get("spatial") or {}).items()
+                    spatial={str(k): v for k, v in _as_dict(data.get("spatial")).items()
                              if isinstance(v, dict)},
                     spatial_room=str(data.get("spatial_room", "nessuno")),
                     spatial_on=bool(data.get("spatial_on", True)),
@@ -770,7 +779,8 @@ def clean_scenes(raw) -> list[dict]:
         if not name or name.casefold() in seen:
             continue
         sounds = []
-        for snd in s.get("sounds") or []:
+        raw_sounds = s.get("sounds")
+        for snd in raw_sounds if isinstance(raw_sounds, list) else []:
             if isinstance(snd, dict) and snd.get("key"):
                 sc = snd.get("scene")
                 sounds.append({"key": str(snd["key"]),
