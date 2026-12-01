@@ -710,7 +710,7 @@ SCENE_COLORS = ("#ff8a3d", "#72b4ff", "#f0cf6a", "#b8a0ff", "#8ad3c7", "#a3d67e"
 LIVE_RATE = 48000
 LIVE_BLOCK = 2048         # campioni: un blocco di calcolo ogni 43 ms
 LIVE_BUFFER_S = 0.15      # audio pronto nell'uscita: margine contro i ritardi del pannello
-LIVE_IDLE_S = 5           # tanto tempo senza suoni in 3D: uscita e calcolo si fermano
+LIVE_IDLE_S = 5           # tanto tempo senza suoni in 3D che si sentono: uscita e calcolo si fermano
 ORBIT_DEG_S = 8.0         # «Gira intorno»: un giro intorno alla testa in 45 s
 SWING_DEG = 60.0          # «Avanti e indietro»: tanto per lato da dove lo metti,
 SWING_S = 16.0            # andata e ritorno in tanto
@@ -851,11 +851,12 @@ class LiveEngine(QObject):
     # ---- suoni ----
 
     def attach(self, key: str, scene: dict) -> bool:
-        """Porta il suono key nel 3D; False se il 3D non è disponibile."""
+        """Porta il suono key nel 3D; False se il 3D non è disponibile.
+        L'uscita si apre quando un suono si sente (set_gain): un mix in
+        pausa non la tiene aperta."""
         if not self._load():
             return False
         self._mix.add(key, self._scene(scene))
-        self._start()
         return True
 
     def detach(self, key: str) -> None:
@@ -869,6 +870,8 @@ class LiveEngine(QObject):
     def set_gain(self, key: str, gain: float) -> None:
         if self._mix is not None:
             self._mix.set_gain(key, gain)
+            if gain > 0.0:
+                self._start()
 
     def push(self, key: str, buf) -> None:
         """L'audio che il player di key ha appena suonato (QAudioBuffer)."""
@@ -973,9 +976,10 @@ class LiveEngine(QObject):
         while self._sink.bytesFree() >= block_bytes and written < 8:
             self._io.write(self._mix.next_block().tobytes())
             written += 1
-        if self._mix.sources:
+        if any(s.gain or s.target for s in self._mix.sources.values()):
             self._idle = 0
-        else:   # le code dei riverberi finiscono, poi tutto si ferma
+        else:   # niente si sente (mix in pausa, muto o vuoto): le code dei
+                # riverberi finiscono, poi tutto si ferma
             self._idle += written * LIVE_BLOCK
             if self._idle > LIVE_IDLE_S * LIVE_RATE:
                 self._timer.stop()
@@ -1611,9 +1615,9 @@ class Mixer(QObject):
         self.changed.emit()   # le strisce dicono «3D»
 
     def _update_orbit_timer(self) -> None:
-        moving = any(self.is_spatial(k)
-                     and (self._active_scene(k) or {}).get("motion", "fermo") != "fermo"
-                     for k in self._tracks)
+        moving = not self._paused and any(
+            self.is_spatial(k) and (self._active_scene(k) or {}).get("motion", "fermo") != "fermo"
+            for k in self._tracks)
         if moving and not self._orbit.isActive():
             self._orbit.start()
         elif not moving:
@@ -1815,6 +1819,7 @@ class Mixer(QObject):
         self._paused = False
         for t in self._tracks.values():
             t.play()
+        self._update_orbit_timer()
         self._emit_all()
 
     def pause_all(self) -> None:
@@ -1823,6 +1828,7 @@ class Mixer(QObject):
         self._paused = True
         for t in self._tracks.values():
             t.pause()
+        self._update_orbit_timer()
         self._emit_all()
 
     def toggle_all(self) -> None:
@@ -1838,6 +1844,7 @@ class Mixer(QObject):
             if p.is_file() and path_key(p) not in self._tracks:
                 self._add(str(p))
         self._paused = True
+        self._update_orbit_timer()
         self._save_mix()
         self._emit_all()
 
