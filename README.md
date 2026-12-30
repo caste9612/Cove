@@ -38,9 +38,8 @@ login.
 
 ### Linux
 
-Version 0.4.0 has no AppImage yet: for now, on Linux Cove is at version
-[0.3.1](https://github.com/caste9612/Cove/releases/tag/v0.3.1), without the 3D and the saved scenes. Download
-`Cove-0.3.1-x86_64.AppImage` from there, make it executable and run it:
+Download `Cove-X.Y.Z-x86_64.AppImage` from the
+[latest release](https://github.com/caste9612/Cove/releases/latest), make it executable and run it:
 
 ```sh
 chmod +x Cove-*-x86_64.AppImage
