@@ -16,7 +16,10 @@ small panel in the system tray, also with the media keys. Several sounds can pla
 volume: rain over a drone, white noise under music. With headphones, each sound of the mix can also be placed
 around you in 3D: rain behind, the drone in front, a fire on the left.
 
-<p align="center"><img src="docs/screenshots/panel.webp" width="420" alt="Cove's panel: the library of built-in sounds and, at the bottom, a mix of rain, drone and white noise playing, each with its progress and volume" /></p>
+<p align="center">
+  <img src="docs/screenshots/panel.webp" width="380" align="top" alt="Cove's panel: the library with the four built-in sounds and, at the bottom, a mix of rain, drone and white noise playing in 3D, each with its progress and volume" />
+  <img src="docs/screenshots/scene.webp" width="380" align="top" alt="The 3D scene: a map seen from above with the listener at the center, the rain behind, the drone in front and the white noise moving on the left, with the saved scenes above and the controls for width, height, movement and room below" />
+</p>
 
 ## Download
 
@@ -35,8 +38,9 @@ login.
 
 ### Linux
 
-Download `Cove-X.Y.Z-x86_64.AppImage` from the
-[latest release](https://github.com/caste9612/Cove/releases/latest), make it executable and run it:
+Version 0.4.0 has no AppImage yet: for now, on Linux Cove is at version
+[0.3.1](https://github.com/caste9612/Cove/releases/tag/v0.3.1), without the 3D and the saved scenes. Download
+`Cove-0.3.1-x86_64.AppImage` from there, make it executable and run it:
 
 ```sh
 chmod +x Cove-*-x86_64.AppImage
